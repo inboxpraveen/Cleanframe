@@ -2,10 +2,6 @@ name: Sync Wiki
 
 # GitHub Wiki lives in a *separate* git repo (*.wiki.git). This job copies
 # wiki/*.md from the main repository whenever those files change on main/master.
-#
-# The built-in GITHUB_TOKEN can CLONE a wiki but cannot PUSH to one, so this job
-# needs a classic PAT with the `repo` scope, stored as the WIKI_TOKEN secret.
-# See wiki/README.md for the two-minute setup.
 on:
   push:
     branches: [main, master]
@@ -23,28 +19,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout wiki
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}.wiki
+          ref: master
+          path: wiki-target
 
       - name: Push wiki pages
         env:
-          GH_TOKEN: ${{ secrets.WIKI_TOKEN }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-
-          if [ -z "${GH_TOKEN}" ]; then
-            echo "::error::WIKI_TOKEN is not set. GitHub's built-in token cannot push"\
-                 "to a wiki repository. Create a classic PAT with the 'repo' scope and"\
-                 "add it as the WIKI_TOKEN repository secret (see wiki/README.md)."
-            exit 1
-          fi
-
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git clone --depth 1 \
-            "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.wiki.git" \
-            wiki-target
 
           # Publish every page except this directory's publish README.
           shopt -s nullglob
@@ -57,10 +47,12 @@ jobs:
           done
 
           cd wiki-target
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
 
           if git diff --staged --quiet; then
-            echo "Wiki already up to date — nothing to commit."
+            echo "Wiki already up to date."
             exit 0
           fi
 
