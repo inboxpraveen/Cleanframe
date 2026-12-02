@@ -207,9 +207,9 @@ def apply_validations(
 
     for rule, res in zip(rules, results, strict=True):
         if not res.found:
-            if mode is Mode.STRICT:
+            if mode is Mode.STRICT or rule.require_column:
                 raise ValidationFailure(
-                    f"Validation failed under strict policy: column {res.column!r} "
+                    f"Validation failed under {mode.value} policy: column {res.column!r} "
                     f"for check {res.check!r} is missing from the frame.",
                     failures=[res],
                 )

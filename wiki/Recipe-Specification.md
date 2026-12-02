@@ -81,6 +81,7 @@ meta:                               # optional free-form
 |-------|---------|
 | key | **Source** column name as it appears in the input file |
 | `rename_to` | Output name after Phase 2 (non-empty string) |
+| `currency` | Expected ISO currency of the source amounts, e.g. `USD`. An explicitly different currency stops replay before column transforms run. Bare numbers use the declared unit. |
 | `ops` | Ordered list of column ops (see below) |
 
 Ops may be bare names or mappings with parameters:
@@ -157,8 +158,8 @@ Default `to_na` tokens (matched case-insensitively after trimming): empty string
 | `dedup` | `subset`, `keep`, `ignore_case` | `subset` is a column name or list (omitted = all columns); `keep` is `first` (default), `last` or `false`; `ignore_case` defaults `false` and also ignores surrounding whitespace. With a `subset`, a row whose key columns are all missing or blank is never a duplicate: two customers without an email are not the same customer |
 | `drop_columns` | `columns` | A name or a list: `drop_columns: [a, b]`. Absent columns are ignored |
 
-`dedup` is serialised at the **top level** — that is what `Recipe.to_dict` emits,
-with default parameters pruned:
+A leading `dedup` operation serialises at the top level. Later operations keep
+their position in `frame_ops`, including additional deduplication steps.
 
 ```yaml
 dedup: {subset: [email]}     # keep: first is the default, so it is omitted
@@ -169,8 +170,23 @@ dedup: true                  # dedup on every column, all defaults
 ```
 
 The equivalent `frame_ops: [{dedup: {subset: [email]}}]` also loads, as does the
-shorthand `dedup: [email, phone]` (a bare subset list). Every other frame op
-serialises under `frame_ops:`.
+shorthand `dedup: [email, phone]` (a bare subset list). Top-level `dedup: false`
+disables that step. To discard every copy of a duplicated key, use
+`dedup: {subset: [email], keep: false}`.
+
+### Currency on replay
+
+Planning checks the full money column for recognised currencies. Mixed currencies
+get a separate currency column. A single currency is recorded in the source
+column's `currency` field. Drift checks report a change of currency, and replay
+enforces the declaration even with `check_drift=False`. The standalone export
+also checks the original source values before removing symbols or casting.
+
+On load, older rules- or LLM-generated numeric recipes recover a currency from
+an unambiguous ISO code in the output name, such as `amount_inr`. For a recipe
+without that provenance or unit, add `currency: INR` beside `ops` when the unit
+is known. If the source can contain several currencies, re-plan on representative
+data or add `extract_currency` before `parse_number` and use a neutral amount name.
 
 ## Validation rules
 
@@ -191,7 +207,8 @@ validate:
     on_fail: warn
 ```
 
-`column` and `check` are required; `on_fail` defaults to `quarantine`.
+`column` and `check` are required. `on_fail` defaults to `quarantine`.
+Set `require_column: true` to raise if the column itself is missing.
 
 ### Named checks
 

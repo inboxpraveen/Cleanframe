@@ -48,9 +48,32 @@ def detect_schema_mapping(df: pd.DataFrame, ctx: DetectorContext) -> Issues:
         return issues
 
     sources = [str(c) for c in df.columns]
-    used: set[str] = set()
+    # Reserve canonical names before aliases, and both before fuzzy matches.
+    # Otherwise a similar earlier schema field can claim a later field's exact name.
+    explicit = {scol.name: scol.name for scol in schema.columns if scol.name in sources}
+    used = set(explicit.values())
+    for scol in schema.columns:
+        if scol.name not in explicit:
+            for alias in scol.aliases:
+                if alias in sources and alias not in used:
+                    explicit[scol.name] = alias
+                    used.add(alias)
+                    break
 
     for scol in schema.columns:
+        if scol.name in explicit:
+            src = explicit[scol.name]
+            if src != scol.name:
+                issues.add(
+                    "schema_mapping",
+                    f"Map declared alias {src!r} to {scol.name!r}",
+                    severity=Severity.INFO,
+                    confidence=1.0,
+                    column=src,
+                    evidence={"target": scol.name, "score": 1.0},
+                    rename_to=scol.name,
+                )
+            continue
         scored: list[tuple[float, float, str]] = []
         for src in sources:
             if src in used:
@@ -58,7 +81,7 @@ def detect_schema_mapping(df: pd.DataFrame, ctx: DetectorContext) -> Issues:
             sim = similarity(scol.name, src)
             sp = ctx.profile.column(src)
             compat = _type_ok(scol.dtype, sp.semantic_type) if sp else True
-            score = 1.0 if (src == scol.name or src in (scol.aliases or [])) else sim
+            score = sim
             if not compat:
                 score -= 0.15
             scored.append((score, sim, src))

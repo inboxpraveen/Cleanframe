@@ -80,8 +80,8 @@ cleanframe clean data/incoming/sample.csv --recipe recipes/customer.recipe.yaml
 | `recipe` | *(required)* | Path of the committed recipe YAML to replay. One recipe per step: use a [matrix](#several-recipes) for more |
 | `out-dir` | *(empty)* | Write the cleaned data here as `<stem>.clean.csv` (`<stem>.clean.xlsx` for Excel inputs). When empty, the run only checks: `apply` always writes, so its outputs go to a scratch directory under `$RUNNER_TEMP` that is deleted with the job. Two inputs with the same stem (`a/x.csv`, `b/x.csv`) are refused in `out-dir` mode rather than overwriting each other |
 | `mode` | `review` | `review`, `auto` or `strict`, passed to `--mode`. `strict` fails a file on any drift or any failing validation |
-| `on-drift` | `error` | `error` stops a drifted file and fails it (exit `3`). `warn` applies it anyway (`--force`), reports the drift in the summary and as a warning annotation, and does not fail. **`mode: strict` always stops on drift**, whatever `on-drift` says |
-| `fail-on-quarantine` | `false` | When `true`, a file whose rows were quarantined by a validation fails (reported as exit `4`). By default quarantining is the recipe working as designed: the rows are counted in the summary and the check passes |
+| `on-drift` | `error` | `error` stops a drifted file (exit `3`). In review and auto mode, `warn` passes `--force` and continues to validation. A successful replay reports drift in the summary and a warning annotation. A missing required field fails validation (exit `4`). **`mode: strict` always stops on drift** |
+| `fail-on-quarantine` | `false` | When `true`, a file with quarantined rows fails with exit `4`. If the installed CLI omits a valid quarantine count, the gate fails with exit `1`. By default quarantining is counted and the check passes |
 | `cleanframe-version` | *(empty)* | The CleanFrame to install: an exact version (`0.5.0`), a PEP 440 specifier (`>=0.5,<0.6`) or `latest`. When empty, the action installs the CleanFrame that matches its own ref (see [Versioning](#versioning)). Must be `0.4.0` or later |
 | `python-version` | `"3.12"` | Python for the action's environment (3.10 or later). Quote it: YAML reads `3.10` as `3.1`. Empty uses `python3`/`python` from `PATH`, for self-hosted runners without `actions/setup-python` |
 | `extra-packages` | *(empty)* | Extra pip requirements installed next to CleanFrame, separated by spaces or newlines. Use `openpyxl` for Excel, `pyarrow` for Parquet, or your [plugin](#custom-ops-plugins) package |
@@ -130,10 +130,11 @@ Each run appends a section like this to the workflow run's summary page:
 >
 > **❌ 1 of 2 files failed** — worst exit code 3 (schema drift). 18 cells changed · 1 row quarantined.
 
-The section ends with "How to fix" hints for the failure kinds it found. For drift, the
-hint is to run `cleanframe suggest FILE --recipe RECIPE --update` locally, review the
-patched recipe and commit it. CleanFrame's warnings sit in a collapsed block below the
-table.
+The section ends with recovery instructions for each failure. For a single-frame recipe,
+run `cleanframe suggest FILE --recipe RECIPE --update` locally and review the draft.
+For a workbook, the findings identify the affected sheet so you can restore the expected
+input or review the corresponding entry in the recipe's `sheets` mapping. CleanFrame's
+warnings appear below the table.
 
 The summary is limited to 200 table rows, 8 drift findings per file and 256 KiB in total,
 which keeps it well under GitHub's 1 MiB limit. Whatever is left out stays in the job log
@@ -228,7 +229,9 @@ jobs:
 ```
 
 An Excel input is written back as `<stem>.clean.xlsx`. A multi-sheet workbook with a
-workbook recipe (`version: 2`) is replayed sheet by sheet.
+workbook recipe (`version: 2`) is replayed sheet by sheet. Workbook totals include
+changed cells and quarantined rows across the tabs. The results file's
+`payload.sheet_summaries` breaks these counts down by sheet.
 
 ### Custom ops (plugins)
 

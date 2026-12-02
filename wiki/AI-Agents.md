@@ -163,7 +163,10 @@ characters of JSON.
   CSV into a file named `recipe.yaml`.
 - **Writes are atomic.** Each output is written to a temporary file and moved into place.
 - **Drift stops by default.** `on_drift="warn"` or `"ignore"` must be passed explicitly. The
-  tool descriptions tell the agent to do that only when the user said so.
+  tool descriptions tell the agent to do that only when the user said so. In review mode,
+  replay can continue when an optional recipe column disappears. A missing column marked
+  as required still returns `ValidationFailure`. Restore the field or review the recipe's
+  mapping for a renamed input, then replay.
 - **Paths** are taken as given and resolved against the server's working directory, which
   depends on the client. Use absolute paths. Results always report absolute paths.
 - **No LLM and no network.** The server never calls a model or the network. The calling agent

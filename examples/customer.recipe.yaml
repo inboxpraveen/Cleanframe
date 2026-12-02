@@ -35,6 +35,7 @@ columns:
         - '%d %b %Y'
   Amount:
     rename_to: amount_inr
+    currency: INR
     ops:
     - parse_number
   City:
@@ -55,12 +56,15 @@ columns:
 validate:
 - column: customer_name
   check: not_null
+  require_column: true
   on_fail: quarantine
 - column: signup_date
   check: not_null
+  require_column: true
   on_fail: quarantine
 - column: amount_inr
   check: not_null
+  require_column: true
   on_fail: quarantine
 - column: amount_inr
   check: '>= 0'
@@ -75,6 +79,7 @@ validate:
   - Delhi
 - column: email
   check: not_null
+  require_column: true
   on_fail: quarantine
 - column: email
   check: valid_email

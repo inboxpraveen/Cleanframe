@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +26,11 @@ import yaml
 from ._util import ensure_parent, load_yaml, read_text, write_text
 from ._version import __version__
 from .dataio import excel_sheet_names
-from .errors import CleanFrameError, CleanFrameWarning, RecipeError
+from .drift import DriftFinding, DriftReport
+from .errors import CleanFrameError, CleanFrameWarning, DriftError, RecipeError, ValidationFailure
 from .recipe import Recipe
 from .result import CleanResult
+from .types import Mode
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +110,8 @@ class WorkbookResult:
     #: openpyxl ``sheet_state`` per sheet read (visible/hidden/veryHidden), so a hidden
     #: tab is written back hidden instead of silently becoming visible.
     sheet_states: dict[str, str] = field(default_factory=dict)
+    #: Sheet membership and per-sheet findings on replay; None when drift was not checked.
+    drift: DriftReport | None = None
 
     @property
     def recipe(self) -> WorkbookRecipe:
@@ -191,7 +195,8 @@ class WorkbookResult:
                 d = self.sheets[name].diff.summary()
                 lines.append(
                     f"  ✓ {name}: {d['changed_cells']} cell(s) changed, "
-                    f"{d['rows_before']} → {d['rows_after']} rows"
+                    f"{d['rows_before']} → {d['rows_after']} rows, "
+                    f"{len(self.sheets[name].quarantine)} quarantined"
                 )
             else:
                 lines.append(f"  · {name}: untouched")
@@ -356,33 +361,67 @@ def apply_workbook(
     check_drift: bool = True,
     on_drift: str = "error",
 ) -> WorkbookResult:
-    """Replay a :class:`WorkbookRecipe` across a workbook's sheets (no LLM)."""
-    from .api import apply_recipe
+    """Replay the named sheets and retain other tabs. A missing recipe sheet is drift."""
+    from .api import _check_on_drift, apply_recipe
 
     wr = _resolve_workbook_recipe(recipe)
+    mode = Mode.coerce(mode)
+    _check_on_drift(on_drift)
     # Replay the read the recipes were planned with, or a verbatim sheet becomes a
     # type-inferred one and the values stop matching.
     text = any(bool((r.read or {}).get("text")) for r in wr.sheets.values())
     frames, order, source = _load_all_sheets(data, text=text)
+    drift = DriftReport(
+        source=source,
+        recovery=(
+            "Inspect the workbook's sheet names and the affected sheet's recipe in the "
+            "YAML sheets mapping. Restore the expected sheet or review and edit its recipe "
+            "and sheet name, then replay the workbook."
+        ),
+    ) if check_drift else None
+    if drift is not None:
+        for name in wr.sheets:
+            if name not in frames:
+                drift.findings.append(DriftFinding(
+                    kind="missing_sheet", sheet=name,
+                    message=f"Required sheet {name!r} is missing. Available sheets: {order!r}.",
+                ))
+        if drift.has_drift and (mode is Mode.STRICT or on_drift == "error"):
+            raise DriftError(drift.render(), report=drift)
+
     results: dict[str, CleanResult] = {}
     untouched: dict[str, pd.DataFrame] = {}
     for name in order:
-        frame = frames[name]
-        if name in wr.sheets:
-            results[name] = apply_recipe(
-                frame,
-                wr.sheets[name],
-                mode=mode,
-                check_drift=check_drift,
-                on_drift=on_drift,
+        if name not in wr.sheets:
+            untouched[name] = frames[name]
+            continue
+        try:
+            result = apply_recipe(
+                frames[name], wr.sheets[name], mode=mode, check_drift=check_drift,
+                # Report warnings once, with sheet names, at the workbook boundary.
+                on_drift="ignore" if on_drift == "warn" else on_drift,
                 source=f"{source}#{name}" if source else name,
             )
-        else:
-            untouched[name] = frame
+        except DriftError as exc:
+            if drift is None or exc.report is None:
+                raise
+            drift.findings.extend(_sheet_findings(name, exc.report))
+            raise DriftError(drift.render(), report=drift) from exc
+        except ValidationFailure as exc:
+            raise ValidationFailure(f"Sheet {name!r}: {exc}", failures=exc.failures) from exc
+        results[name] = result
+        if drift is not None and result.drift is not None:
+            drift.findings.extend(_sheet_findings(name, result.drift))
+    if drift is not None and drift.has_drift and on_drift == "warn":
+        warnings.warn("CleanFrame: " + drift.render(), CleanFrameWarning, stacklevel=2)
     return WorkbookResult(
         sheets=results, untouched=untouched, sheet_order=order, source=source,
-        sheet_states=_sheet_states(source),
+        sheet_states=_sheet_states(source), drift=drift,
     )
+
+
+def _sheet_findings(name: str, report: DriftReport) -> list[DriftFinding]:
+    return [replace(f, sheet=name, message=f"Sheet {name!r}: {f.message}") for f in report.findings]
 
 
 def _resolve_workbook_recipe(recipe: WorkbookRecipe | str | Path | dict) -> WorkbookRecipe:

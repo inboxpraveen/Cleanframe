@@ -268,7 +268,8 @@ columns:
     parse_date: {dayfirst: true, allowed: ["%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"]}
   "Amount":
     rename_to: amount_inr
-    ops: [{remove_symbols: ["₹", ","]}, {cast: float}]
+    currency: INR
+    ops: [parse_number]
   "City":
     rename_to: city
     normalize_values: {Bengaluru: Bangalore, BLR: Bangalore, Bombay: Mumbai}

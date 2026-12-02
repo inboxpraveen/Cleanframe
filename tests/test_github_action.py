@@ -77,7 +77,7 @@ def _workspace(root: Path) -> Path:
     shutil.copy(EXAMPLES / "messy_customers.csv", root / "data" / "jan.csv")
     shutil.copy(EXAMPLES / "customer.recipe.yaml", root / RECIPE)
     lines = (EXAMPLES / "messy_customers.csv").read_text(encoding="utf-8").splitlines()
-    header = lines[0].replace("Amount", "Total Amount") + ",Loyalty Tier"
+    header = lines[0].replace("Phone", "Contact Phone") + ",Loyalty Tier"
     drifted = [header] + [line + ",gold" for line in lines[1:]]
     (root / "data" / "feb.csv").write_text("\n".join(drifted) + "\n", encoding="utf-8")
     return root
@@ -324,7 +324,7 @@ def test_render_reports_every_kind_of_result(tmp_path, captured):
     jan, feb, strict, usage, missing = rows
     assert jan.startswith(f"| ✅ | data/jan.csv | Passed | {changed:,} | 1 |")
     assert feb.startswith("| 🛑 | data/feb.csv | Schema drift (exit 3) | — | — |")
-    assert "**warning** Column \"Total Amount\" is new" in feb
+    assert "**warning** Column \"Contact Phone\" is new" in feb
     assert "<br>" in feb  # findings are bulleted inside the cell
     assert "Validation failed (exit 4)" in strict and "email:valid\\_email" in strict
     assert "Usage error (exit 2)" in usage and "invalid choice: 'bogus'" in usage
@@ -361,8 +361,9 @@ def test_on_drift_warn_passes_but_reports_drift_and_warnings(tmp_path, captured)
     assert outputs["changed-cells"] == str(captured["forced"]["payload"]["diff"]["changed_cells"])
     assert "| ⚠️ | data/feb.csv | Applied despite drift |" in markdown
     assert "Passed with drift" in markdown
-    assert "<details><summary>⚠️ CleanFrame warnings (3)</summary>" in markdown
-    assert "skipped recipe column 'Amount'" in markdown
+    warning_count = len(captured["forced"]["payload"]["warnings"])
+    assert f"<details><summary>⚠️ CleanFrame warnings ({warning_count})</summary>" in markdown
+    assert "skipped recipe column 'Phone'" in markdown
     assert "::warning file=data/feb.csv,title=CleanFrame%3A applied despite drift::" in _stdout(proc)
 
 
@@ -375,6 +376,17 @@ def test_fail_on_quarantine_turns_quarantined_rows_into_exit_4(tmp_path, capture
     changed = captured["ok"]["payload"]["diff"]["changed_cells"]
     assert f"| ❌ | data/jan.csv | Rows quarantined | {changed:,} | 1 |" in markdown
     assert "fail-on-quarantine is on" in markdown
+
+
+@pytest.mark.parametrize("count", [None, -1, "unknown", False])
+def test_quarantine_gate_refuses_an_unusable_count(summary, count):
+    payload = {"status": "ok", "sheets": ["Orders"]}
+    if count is not None:
+        payload["rows_quarantined"] = count
+    record = {"file": "old.xlsx", "exit_code": 0, "payload": payload}
+    outcome = summary.classify(record, fail_on_quarantine=True)
+    assert outcome.effective_exit == 1 and "rows_quarantined" in outcome.message
+    assert not summary.classify(record, fail_on_quarantine=False).failed
 
 
 def test_a_run_without_json_is_reported_not_crashed_on(tmp_path):
@@ -467,6 +479,60 @@ def test_run_check_only_leaves_the_workspace_untouched(tmp_path):
     assert outputs["exit-code"] == "0" and outputs["drift"] == "false"
 
 
+def test_workbook_gate_and_drift_from_real_cli_summaries(tmp_path):
+    import pandas as pd
+
+    import cleanframe as cf
+
+    work = tmp_path / "repo"
+    work.mkdir()
+
+    def write_book(name, sheet, *, drift=False):
+        with pd.ExcelWriter(work / name, engine="openpyxl") as writer:
+            orders = {"name": [" Ada ", " Beau "], "qty": [1, -1]}
+            if drift:
+                orders["currency"] = ["USD", "USD"]
+            pd.DataFrame(orders).to_excel(writer, sheet_name=sheet, index=False)
+            pd.DataFrame({"note": ["one"]}).to_excel(writer, sheet_name="Notes", index=False)
+
+    write_book("original.xlsx", "Orders")
+    write_book("renamed.xlsx", "Invoices")
+    write_book("extra_column.xlsx", "Orders", drift=True)
+    recipe = cf.clean_workbook(work / "original.xlsx", sheets=["Orders"]).recipe
+    recipe.sheets["Orders"].validations.append(cf.ValidationRule("qty", ">= 0"))
+    recipe.save(work / "book.yaml")
+
+    def run(name, **settings):
+        results_dir = tmp_path / name
+        results_dir.mkdir()
+        env = _env(results_dir, CF_FILES=f"{name}.xlsx", CF_RECIPE="book.yaml", **settings)
+        proc = _summary_py(["run"], work, env)
+        outputs = _outputs(results_dir)
+        results = json.loads(Path(outputs["results-file"]).read_text(encoding="utf-8"))
+        return proc.returncode, outputs, results["files"][0]["payload"], _step_summary(results_dir)
+
+    code, totals, payload, markdown = run("original", CF_FAIL_ON_QUARANTINE="true")
+    assert code == 4 and totals["quarantined"] == "1"
+    assert (payload["rows_in"], payload["rows_out"], payload["rows_dropped"]) == (3, 2, 1)
+    orders = payload["sheet_summaries"]["Orders"]
+    assert orders["rows_quarantined"] == 1 and orders["changed_cells"] > 0
+    assert totals["changed-cells"] == str(orders["changed_cells"])
+    notes = payload["sheet_summaries"]["Notes"]
+    assert notes["status"] == "untouched" and notes["rows_in"] == notes["rows_out"] == 1
+    assert ".quarantine" in markdown and "--quarantine rows.csv" not in markdown
+
+    code, totals, payload, markdown = run("renamed")
+    assert code == 3 and totals["drift"] == "true"
+    assert payload["drift"]["findings"][0]["sheet"] == "Orders"
+    assert payload["drift"]["findings"][0]["kind"] == "missing_sheet"
+    assert "cleanframe suggest" not in markdown and "Workbook drift" in markdown
+
+    code, totals, payload, _ = run("extra_column", CF_ON_DRIFT="warn")
+    assert code == 0 and totals["drift"] == "true" and totals["quarantined"] == "1"
+    assert payload["sheet_summaries"]["Orders"]["drift"]["has_drift"]
+    assert all(f["sheet"] == "Orders" for f in payload["drift"]["findings"])
+
+
 def test_run_on_drift_warn_applies_and_strict_still_stops(tmp_path):
     work = _workspace(tmp_path / "repo")
     warn = _summary_py(["run"], work, _env(tmp_path, CF_FILES="data/feb.csv", CF_RECIPE=RECIPE, CF_ON_DRIFT="warn"))
@@ -480,6 +546,23 @@ def test_run_on_drift_warn_applies_and_strict_still_stops(tmp_path):
         _env(strict_dir, CF_FILES="data/feb.csv", CF_RECIPE=RECIPE, CF_ON_DRIFT="warn", CF_MODE="strict"),
     )
     assert strict.returncode == 3, _stdout(strict)
+
+
+def test_run_on_drift_warn_still_fails_without_required_amount(tmp_path):
+    work = _workspace(tmp_path / "repo")
+    source = work / "data" / "missing_required.csv"
+    text = (work / "data" / "jan.csv").read_text(encoding="utf-8")
+    source.write_text(text.replace("Amount", "Total Amount", 1), encoding="utf-8")
+    env = _env(tmp_path, CF_FILES="data/missing_required.csv", CF_RECIPE=RECIPE,
+               CF_ON_DRIFT="warn", CF_OUT_DIR="cleaned")
+    proc = _summary_py(["run"], work, env)
+    assert proc.returncode == 4, _stdout(proc)
+    outputs = _outputs(tmp_path)
+    assert outputs["failed-files"] == "1" and outputs["exit-code"] == "4"
+    payload = json.loads(Path(outputs["results-file"]).read_text(encoding="utf-8"))["files"][0]["payload"]
+    assert payload["status"] == "validation_failed"
+    assert "'amount_inr'" in payload["error"]["message"] and "missing" in payload["error"]["message"]
+    assert not (work / "cleaned" / "missing_required.clean.csv").exists()
 
 
 def test_run_rejects_bad_inputs_before_running_anything(tmp_path):
@@ -577,3 +660,91 @@ def test_parse_payload_rejects_non_objects(summary):
     assert summary.parse_payload('{"status": "ok"}') == {"status": "ok"}
     for text in ("", "not json", "[1, 2]", "Traceback (most recent call last):"):
         assert summary.parse_payload(text) is None
+
+
+PRODUCTION_BATCHES = yaml.safe_load(
+    (Path(__file__).parent / "fixtures/production_replay.yaml").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("batch", PRODUCTION_BATCHES.values(), ids=PRODUCTION_BATCHES)
+def test_same_batch_through_python_yaml_stream_cli_and_action(tmp_path, capsys, batch):
+    """One expected output and publish decision, independent of the replay entry point."""
+    import csv
+
+    import cleanframe as cf
+    from cleanframe.cli import main
+    from cleanframe.fingerprint import fingerprint_dataframe
+
+    extension = batch.get("extension", "csv")
+    source = tmp_path / f"batch.{extension}"
+    if "rows" in batch:
+        rows = [row for count, row in batch["rows"] for _ in range(count)]
+        incoming = "\n".join([batch["header"], *rows]) + "\n"
+    else:
+        incoming = batch["input"]
+    source.write_text(incoming, encoding="utf-8")
+    training = tmp_path / f"training.{extension}"
+    training.write_text(batch.get("training", incoming), encoding="utf-8")
+    if "recipe" in batch:
+        recipe = cf.Recipe.from_dict(batch["recipe"])
+        recipe.source_fingerprint = fingerprint_dataframe(cf.read_frame(training, **(recipe.read or {})))
+    else:
+        recipe = cf.clean(training, text=extension == "csv", target_schema=batch.get("schema")).recipe
+    if batch.get("suggest_update"):
+        recipe, _ = cf.suggest_update(source, recipe)
+    saved = recipe.save(tmp_path / "monthly.yaml")
+    drift = batch.get("drift")
+    held = batch.get("held", [])
+    expected = batch.get("expected", "")
+    outputs = []
+
+    for index, plan in enumerate((recipe, saved)):
+        if drift:
+            with pytest.raises(cf.DriftError) as error:
+                cf.apply_recipe(source, plan)
+            assert error.value.report.by_kind(drift)
+        else:
+            result = cf.apply_recipe(source, plan)
+            assert len(result.quarantine) == len(held)
+            assert not result.drift.has_drift
+            outputs.append(cf.write_frame(result.dataframe, tmp_path / f"python-{index}.csv"))
+
+    sizes = [None]
+    if extension == "csv" and batch.get("streamable", True):
+        sizes.extend([1, 31])
+    for size in sizes:
+        out = tmp_path / f"output-{size}.csv"
+        quarantine = tmp_path / f"quarantine-{size}.csv"
+        args = ["apply", str(source), "--recipe", str(saved), "--out", str(out),
+                "--quarantine", str(quarantine), "--json"]
+        if size:
+            args.extend(["--chunksize", str(size)])
+        code = main(args)
+        payload = json.loads(capsys.readouterr().out)
+        assert code == payload["exit_code"] == (3 if drift else 0)
+        if drift:
+            assert any(f["kind"] == drift for f in payload["drift"]["findings"])
+            assert not out.exists()
+        else:
+            assert payload["rows_out"] == len(expected.splitlines()) - 1
+            assert payload["rows_quarantined"] == len(held)
+            outputs.append(out)
+            if held:
+                with quarantine.open(encoding="utf-8", newline="") as handle:
+                    assert [row[0] for row in list(csv.reader(handle))[1:]] == held
+
+    run = _summary_py(["run"], tmp_path, _env(
+        tmp_path, CF_FILES=source.name, CF_RECIPE=saved.name, CF_OUT_DIR="action-out",
+    ))
+    assert run.returncode == (3 if drift else 0), _stdout(run)
+    verdict = _outputs(tmp_path)
+    assert verdict["drift"] == ("true" if drift else "false")
+    assert int(verdict["quarantined"]) == len(held)
+    action_out = tmp_path / "action-out" / "batch.clean.csv"
+    if drift:
+        assert not action_out.exists()
+    else:
+        outputs.append(action_out)
+        for out in outputs:
+            assert out.read_bytes() == expected.encode("utf-8")

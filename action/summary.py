@@ -637,6 +637,7 @@ class Outcome:
     message: str | None = None
     warnings: list[str] = field(default_factory=list)
     version: str | None = None
+    workbook: bool = False
 
     @property
     def failed(self) -> bool:
@@ -663,10 +664,15 @@ def classify(record: Mapping, *, fail_on_quarantine: bool) -> Outcome:
             out.findings = [f for f in drift.get("findings") or [] if isinstance(f, dict)]
         if payload.get("status") == "drift":
             out.has_drift = True
+        out.workbook = isinstance(payload.get("sheets"), list) or any(
+            "sheet" in finding for finding in out.findings
+        )
         diff = payload.get("diff")
         changed = diff.get("changed_cells") if isinstance(diff, dict) else None
         out.changed_cells = _as_int(changed if changed is not None else payload.get("changed_cells"))
         out.quarantined = _as_int(payload.get("rows_quarantined"))
+        if out.quarantined is not None and out.quarantined < 0:
+            out.quarantined = None
         error = payload.get("error")
         if isinstance(error, dict) and error.get("message"):
             out.message = str(error["message"])
@@ -692,11 +698,18 @@ def classify(record: Mapping, *, fail_on_quarantine: bool) -> Outcome:
         )
         return out
     if code == EXIT_OK:
-        if fail_on_quarantine and (out.quarantined or 0) > 0:
+        if fail_on_quarantine and out.quarantined is None:
+            out.effective_exit = EXIT_ERROR
+            out.label = "Quarantine count unavailable"
+            out.message = (
+                "The CLI summary must report a nonnegative rows_quarantined count for "
+                "fail-on-quarantine. Use a CleanFrame release that reports this count."
+            )
+        elif fail_on_quarantine and out.quarantined:
             out.effective_exit = EXIT_VALIDATION
             out.label = "Rows quarantined"
             out.message = (
-                f"{_plural(out.quarantined or 0, 'row')} failed validation and were "
+                f"{_plural(out.quarantined, 'row')} failed validation and were "
                 "quarantined; fail-on-quarantine is on."
             )
         elif out.has_drift:
@@ -747,11 +760,15 @@ def _table_row(outcome: Outcome) -> str:
 
 def _fix_hints(outcomes: Sequence[Outcome], recipe: str, has_errors: bool) -> list[str]:
     codes = {o.effective_exit for o in outcomes if o.failed}
-    quarantine_failed = any(
-        o.exit_code == EXIT_OK and o.effective_exit == EXIT_VALIDATION for o in outcomes
-    )
+    quarantine_failed = [o for o in outcomes if o.exit_code == EXIT_OK and o.effective_exit == EXIT_VALIDATION]
     hints = []
-    if EXIT_DRIFT in codes:
+    if any(o.workbook and o.effective_exit == EXIT_DRIFT for o in outcomes):
+        hints.append(
+            "🛑 **Workbook drift** — inspect the named sheet in the workbook and its entry "
+            "in the recipe's <code>sheets</code> mapping. Restore the expected input "
+            "or review the edited workbook recipe, then replay it."
+        )
+    if any(not o.workbook and o.effective_exit == EXIT_DRIFT for o in outcomes):
         hints.append(
             "🛑 **Schema drift** — the file no longer matches the recipe. Run "
             f"<code>cleanframe suggest FILE --recipe {html.escape(_one_line(recipe))} --update</code> "
@@ -765,7 +782,13 @@ def _fix_hints(outcomes: Sequence[Outcome], recipe: str, has_errors: bool) -> li
             "<code>mode: strict</code> met a failing check. Fix the data, or change the "
             "check in the recipe."
         )
-    if quarantine_failed:
+    if any(o.workbook for o in quarantine_failed):
+        hints.append(
+            "❌ **Workbook rows quarantined** — see <code>sheet_summaries</code> in the "
+            "results file for counts. Inspect each affected sheet's "
+            "<code>cf.apply_workbook(file, recipe).sheets[name].quarantine</code> locally."
+        )
+    if any(not o.workbook for o in quarantine_failed):
         hints.append(
             "❌ **Rows quarantined** — rows failed a validation and were set aside; "
             "<code>fail-on-quarantine: true</code> treats that as a failure. Re-run "
@@ -777,7 +800,7 @@ def _fix_hints(outcomes: Sequence[Outcome], recipe: str, has_errors: bool) -> li
             "must match a file, and paths are relative to the workspace root."
         )
     unknown = {c for c in codes if c not in _EXIT_LABELS}
-    if EXIT_ERROR in codes or unknown:
+    if any(o.exit_code == EXIT_ERROR for o in outcomes) or unknown:
         hints.append(
             "❌ **Error** — a file or the recipe could not be read or written; the message "
             "above and the job log say which."

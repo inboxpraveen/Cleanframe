@@ -95,6 +95,17 @@ def detect_currency_text(text, symbols, words, known_codes):
     return table[hit.group(0)] if hit else None
 
 
+def check_currency_text(value, expected, symbols, words, known_codes):
+    """Check a stated currency before converting a cell to a bare amount."""
+    if isinstance(value, str):
+        actual = detect_currency_text(value, symbols, words, known_codes)
+        if actual is not None and actual != expected:
+            raise ValueError(
+                f"Expected currency {expected}, found {actual}. Re-plan on the new file "
+                "or extract the currency into a separate column before parsing amounts."
+            )
+
+
 _INVISIBLE = {ord(c): None for c in "\u200b\u2060\ufeff"}
 
 

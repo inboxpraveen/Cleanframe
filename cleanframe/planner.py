@@ -161,6 +161,10 @@ class RulesPlanner:
                     (rank, issue.confidence, proposal.rename_to)
                 )
 
+        if schema is not None:
+            for name in schema.column_names:
+                if name in df.columns:
+                    rename_candidates[name] = [(0, 1.0, name)]
         renames = self._resolve_renames(df, rename_candidates, rename_columns)
         self._apply_schema_casts(df, schema, column_ops, renames)
 
@@ -180,6 +184,7 @@ class RulesPlanner:
             validations=validations,
             source_fingerprint=fingerprint_dataframe(df),
         )
+        bind_currency_columns(recipe, issues)
         notes = self._notes(issues, mode, threshold)
         recipe.stamp_meta(generated_by="rules", mode=mode.value, notes=notes or None)
         return recipe
@@ -210,11 +215,11 @@ class RulesPlanner:
         # with both "First Name" and "first_name" — the former must not snake_case
         # onto the latter). A colliding rename is dropped; the column keeps its
         # source name, and only if that too is taken do we fall back to a suffix.
-        occupied: set[str] = {str(c) for c in df.columns if str(c) not in chosen}
+        occupied: set[str] = {str(c) for c in df.columns if chosen.get(str(c), str(c)) == str(c)}
         final: dict[str, str] = {}
         for col in df.columns:
             col = str(col)
-            if col not in chosen:
+            if chosen.get(col, col) == col:
                 continue  # keeps its original name, already reserved
             target = chosen[col]
             if target not in occupied:
@@ -245,11 +250,16 @@ class RulesPlanner:
             src = output_to_source.get(scol.name)
             if src is None:
                 continue
-            existing = {op.name for op in column_ops.get(src, [])}
-            if scol.dtype in ("integer", "float") and not ({"parse_number", "cast"} & existing):
-                column_ops.setdefault(src, []).append(Op("cast", {"to": scol.dtype}))
-            elif scol.dtype == "integer" and "parse_number" in existing and "cast" not in existing:
-                column_ops.setdefault(src, []).append(Op("cast", {"to": "int"}))
+            ops = column_ops.get(src, [])
+            existing = {op.name for op in ops}
+            if scol.dtype in ("integer", "float"):
+                casts = [op for op in ops if op.name == "cast"]
+                allowed = {"int", "int64", "integer"} if scol.dtype == "integer" else {"float", "float64", "number"}
+                if casts:
+                    if str(casts[-1].params.get("to", "")).lower() not in allowed:
+                        casts[-1].params = {"to": scol.dtype}
+                elif scol.dtype == "integer" or "parse_number" not in existing:
+                    column_ops.setdefault(src, []).append(Op("cast", {"to": scol.dtype}))
             if scol.dtype in ("date", "datetime") and "parse_date" not in existing and scol.date_formats:
                 column_ops.setdefault(src, []).append(
                     Op("parse_date", {"formats": list(scol.date_formats)})
@@ -273,21 +283,23 @@ class RulesPlanner:
         if schema is not None:
             output_names = {out(str(c)) for c in df.columns}
             for scol in getattr(schema, "columns", []):
+                if scol.required:
+                    rules.append(ValidationRule(scol.name, "not_null", on_fail, require_column=True))
                 if scol.name not in output_names:
                     continue
-                if scol.required:
-                    rules.append(ValidationRule(scol.name, "not_null", on_fail))
                 if scol.unique:
                     rules.append(ValidationRule(scol.name, "unique", on_fail))
                 if scol.dtype == "email":
                     rules.append(ValidationRule(scol.name, "valid_email", on_fail))
                 if scol.dtype == "phone":
                     rules.append(ValidationRule(scol.name, "valid_phone", on_fail))
+                if scol.dtype == "url":
+                    rules.append(ValidationRule(scol.name, "valid_url", on_fail))
                 if scol.min is not None:
                     rules.append(ValidationRule(scol.name, f">= {scol.min}", on_fail))
                 if scol.max is not None:
                     rules.append(ValidationRule(scol.name, f"<= {scol.max}", on_fail))
-                if scol.allowed_values:
+                if scol.allowed_values is not None:
                     rules.append(
                         ValidationRule(scol.name, "in", on_fail, params={"values": list(scol.allowed_values)})
                     )
@@ -299,6 +311,57 @@ class RulesPlanner:
                 elif cp.semantic_type == "phone":
                     rules.append(ValidationRule(o, "valid_phone", on_fail))
         return rules
+
+    def enforce_target_schema(
+        self, recipe: Recipe, df: pd.DataFrame, profile: DataFrameProfile,
+        issues: Issues, schema: Any, mode: Mode,
+    ) -> None:
+        """Apply user mappings, casts and validations to an externally planned recipe."""
+        targets = {
+            issue.column: issue.proposal.rename_to for issue in issues
+            if issue.detector == "schema_mapping" and issue.column is not None
+            and issue.proposal is not None and issue.proposal.rename_to
+            and issue.confidence >= MODE_THRESHOLDS[mode]
+        }
+        targets.update({name: name for name in schema.column_names if name in df.columns})
+        updated_outputs = {}
+        for source, target in targets.items():
+            col = recipe.column(source)
+            if col is None:
+                if source == target:
+                    continue
+                col = ColumnRecipe(source)
+                recipe.columns.append(col)
+            if col.output_name != target:
+                updated_outputs[col.output_name] = target
+                col.rename_to = target if target != source else None
+        for rule in recipe.validations:
+            rule.column = updated_outputs.get(rule.column, rule.column)
+        for op in recipe.frame_ops:
+            if op.name == "dedup" and op.params.get("subset"):
+                op.params["subset"] = [updated_outputs.get(c, c) for c in op.params["subset"]]
+
+        renames = recipe.rename_map()
+        ops = {col.source: list(col.ops) for col in recipe.columns}
+        self._apply_schema_casts(df, schema, ops, renames)
+        for source, column_ops in ops.items():
+            col = recipe.column(source)
+            if col is None:
+                col = ColumnRecipe(source)
+                recipe.columns.append(col)
+            col.ops = column_ops
+
+        for required in self._build_validations(df, profile, schema, renames, mode):
+            matches = [
+                rule for rule in recipe.validations
+                if (rule.column, rule.check, rule.params) == (required.column, required.check, required.params)
+            ]
+            if not matches:
+                recipe.validations.append(required)
+            for rule in matches:
+                rule.require_column |= required.require_column
+                if rule.on_fail != "error":
+                    rule.on_fail = required.on_fail
 
     def _notes(self, issues: Issues, mode: Mode, threshold: float) -> list[str]:
         notes: list[str] = []
@@ -319,6 +382,29 @@ class RulesPlanner:
                 + ", ".join(sorted({i.kind for i in unresolved}))
             )
         return notes
+
+
+def bind_currency_columns(recipe: Recipe, issues: Issues) -> None:
+    """Keep a currency declaration or a per-row currency column with numeric amounts."""
+    money = {issue.column: issue for issue in issues if issue.kind == "currency_format"}
+    for col in recipe.columns:
+        numeric = col.parses_amount()
+        named = col.named_currency()
+        issue = money.get(col.source)
+        if issue and issue.proposal and numeric and all(op.name != "parse_number" for op in col.ops):
+            # A schema or model may ask for a numeric cast without handling the
+            # original currency symbols first. Use the detector's locale for it.
+            parser = next(op for op in issue.proposal.ops if op.name == "parse_number")
+            before = next(i for i, op in enumerate(col.ops) if op.name in ("cast", "round"))
+            col.ops.insert(before, Op(parser.name, dict(parser.params)))
+        if named and (numeric or col.rename_to):
+            col.currency = named
+        elif issue and numeric:
+            codes = issue.evidence.get("currencies", [])
+            if len(codes) == 1:
+                col.currency = codes[0]
+            elif not any(op.name == "extract_currency" for op in col.ops):
+                col.ops.insert(0, Op("extract_currency", {"to": f"{snake_case(col.source)}_currency"}))
 
 
 def _dedup_ops(ops: list[Op]) -> list[Op]:
@@ -349,7 +435,14 @@ def plan_recipe(
     if issues is None:
         issues = run_detectors(df, profile=profile, schema=schema, options=options)
     planner = planner or RulesPlanner()
-    return planner.plan(df, profile, issues, schema=schema, mode=mode, options=options)
+    recipe = planner.plan(df, profile, issues, schema=schema, mode=mode, options=options)
+    from .llm import LLMPlanner
+
+    if type(planner) not in (RulesPlanner, LLMPlanner):
+        if schema is not None:
+            RulesPlanner().enforce_target_schema(recipe, df, profile, issues, schema, Mode.coerce(mode))
+        bind_currency_columns(recipe, issues)
+    return recipe
 
 
 __all__ = ["Planner", "RulesPlanner", "plan_recipe", "MODE_THRESHOLDS", "OP_ORDER"]

@@ -119,6 +119,18 @@ Drift also covers **number formats**: if a column the recipe parses with `parse_
 
 Mechanical drift patches (repoint renamed columns, extend date formats). Date formats are learned **only from the values the recipe cannot parse today**, so a value that already parses is never re-read differently; if no known format fits the new values the patch says so instead of guessing. Number-format drift is reported but not auto-patched — set the op's `decimal`/`thousands` yourself. Also takes `source`, `sheet`, `columns`, `nrows`, `skiprows`, `header_row`; the recipe's recorded `read:` binding is re-applied so a workbook or `;`-separated file is read the way it was planned. `out=` writes the patched recipe.
 
+A rename needs one missing source and one unambiguous replacement. The draft
+keeps the original output name and validation rules. Check
+`patched.meta.get("unresolved_drift", [])` for changes that still need review.
+They continue to stop default replay. Restore the expected input, or review and
+re-plan for the new contract. The CLI writes the draft and exits `3` while any
+blocking finding remains.
+
+If a recipe selects specific columns and one disappears, pass the complete
+replacement selection with `columns=[...]` (CLI `suggest --columns ...`).
+The draft records a matched replacement in its `read.columns` so subsequent
+replays use the reviewed projection.
+
 ---
 
 ## `cf.infer_schema(df, name=None, **kwargs) → Schema`
@@ -188,7 +200,10 @@ print(summary.render())
 | `check_drift` / `on_drift` | `True` / `"error"` | Drift checked over every row (first pass) before any output is written |
 | `quarantine_path` | `None` | Where to write quarantined rows; without it they are counted and warned about, not saved |
 
-`cf.check_streamable(recipe)` is the pre-flight. GLOBAL ops are refused with a named `CleanFrameError`: `dedup`; `fill_na` with `mean`/`median`/`mode`/`ffill`/`bfill`; `cast` to `category`/`datetime`/`date`; `parse_date` without explicit formats; the `unique` validator; and any unknown custom op (default-DENY).
+`cf.check_streamable(recipe)` checks whether each step can run independently in chunks.
+It raises `CleanFrameError` for `dedup`, non-constant `fill_na`, casts to `category`,
+`datetime` or `date`, `parse_date` with inferred inputs or raw datetime output,
+the `unique` validator, and custom operations without an explicit streaming declaration.
 
 CLI: `cleanframe apply FILE --recipe R --chunksize N [--out O]` streams; global-op recipes print a clear refusal.
 

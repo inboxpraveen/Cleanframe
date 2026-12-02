@@ -15,7 +15,7 @@ def test_drift_detects_rename_missing_and_format(messy_df, drifted_df):
     report = detect_drift(drifted_df, recipe, source="month2.csv")
     kinds = {f.kind for f in report.findings}
     assert "renamed_column" in kinds  # Amt (INR) ~ amount_inr
-    assert "missing_column" in kinds  # Amount gone
+    assert "missing_column" not in kinds  # the Amount -> Amt (INR) rename explains it
     assert "format_drift" in kinds  # "Jan 5, 2026" unmatched
     assert report.has_drift
 
@@ -31,6 +31,7 @@ def test_rename_finding_has_confident_match(messy_df, drifted_df):
     report = detect_drift(drifted_df, recipe)
     rename = next(f for f in report.by_kind("renamed_column") if f.column == "Amt (INR)")
     assert rename.evidence["match"] == "amount_inr"
+    assert rename.evidence["source"] == "Amount"
     assert rename.evidence["score"] >= 0.6
 
 

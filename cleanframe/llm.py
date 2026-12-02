@@ -949,6 +949,7 @@ class LLMPlanner:
         options: dict[str, Any] | None = None,
     ) -> Recipe:
         from .fingerprint import fingerprint_dataframe
+        from .planner import plan_recipe
 
         mode = Mode.coerce(mode)
         if self.exposure is LLMExposure.NONE:
@@ -958,8 +959,9 @@ class LLMPlanner:
                 CleanFrameWarning,
                 stacklevel=2,
             )
-            recipe = self._fallback().plan(
-                df, profile, issues, schema=schema, mode=mode, options=options
+            recipe = plan_recipe(
+                df, profile=profile, issues=issues, schema=schema, mode=mode, options=options,
+                planner=self._fallback(),
             )
             recipe.meta["llm_exposure"] = "none"
             return recipe
@@ -981,8 +983,9 @@ class LLMPlanner:
                 CleanFrameWarning,
                 stacklevel=2,
             )
-            recipe = self._fallback().plan(
-                df, profile, issues, schema=schema, mode=mode, options=options
+            recipe = plan_recipe(
+                df, profile=profile, issues=issues, schema=schema, mode=mode, options=options,
+                planner=self._fallback(),
             )
             recipe.meta["llm_fallback"] = str(exc)
             return recipe
@@ -1040,6 +1043,11 @@ class LLMPlanner:
                 ) from exc
             raise
         recipe = _finalize_llm_recipe(parsed, mode=mode)
+        from .planner import RulesPlanner, bind_currency_columns
+
+        if schema is not None:
+            RulesPlanner().enforce_target_schema(recipe, df, profile, issues, schema, mode)
+        bind_currency_columns(recipe, issues)
         blocked = recipe.meta.get("llm_blocked_ops")
         if blocked:
             warnings.warn(

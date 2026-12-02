@@ -26,17 +26,17 @@ from typing import Any
 
 import yaml
 
-from ._util import load_yaml, read_text, write_text
+from ._util import load_yaml, read_text, token_set, write_text
 from ._version import __version__
 from .checks import check_is_known
 from .errors import RecipeError
-from .ops import OP_REGISTRY, get_op, normalize_op, op_to_compact
+from .ops import _KNOWN_CODES, OP_REGISTRY, get_op, normalize_op, op_to_compact
 from .types import Op
 
 RECIPE_VERSION = 1
 
 #: Keys allowed inside a column entry besides op names.
-_COLUMN_RESERVED = {"rename_to", "ops", "source", "name"}
+_COLUMN_RESERVED = {"rename_to", "ops", "source", "name", "currency"}
 
 #: Allowed ValidationRule.on_fail values (typos must fail at load, not quarantine).
 _VALID_ON_FAIL = frozenset({"quarantine", "error", "warn", "drop", "null"})
@@ -66,9 +66,12 @@ class ValidationRule:
     check: str
     on_fail: str = "quarantine"
     params: dict[str, Any] = field(default_factory=dict)
+    require_column: bool = False
 
     def to_dict(self) -> dict:
         out: dict[str, Any] = {"column": self.column, "check": self.check, "on_fail": self.on_fail}
+        if self.require_column:
+            out["require_column"] = True
         out.update(self.params)
         return out
 
@@ -88,12 +91,16 @@ class ValidationRule:
                 f"Validation on_fail must be one of {sorted(_VALID_ON_FAIL)}, got {on_fail!r}."
             )
         check_is_known(str(raw["check"]))
-        params = {k: v for k, v in raw.items() if k not in ("column", "check", "on_fail")}
+        require_column = raw.get("require_column", False)
+        if not isinstance(require_column, bool):
+            raise RecipeError("Validation require_column must be true or false.")
+        params = {k: v for k, v in raw.items() if k not in ("column", "check", "on_fail", "require_column")}
         return cls(
             column=str(raw["column"]),
             check=str(raw["check"]),
             on_fail=on_fail,
             params=params,
+            require_column=require_column,
         )
 
 
@@ -104,15 +111,31 @@ class ColumnRecipe:
     source: str
     rename_to: str | None = None
     ops: list[Op] = field(default_factory=list)
+    currency: str | None = None
 
     @property
     def output_name(self) -> str:
         return self.rename_to or self.source
 
+    def named_currency(self) -> str | None:
+        codes = {token.upper() for token in token_set(self.output_name)} & _KNOWN_CODES
+        return next(iter(codes)) if len(codes) == 1 else None
+
+    def parses_amount(self) -> bool:
+        return any(
+            op.name in ("parse_number", "round") or (
+                op.name == "cast" and str(op.params.get("to", "")).lower()
+                in ("int", "integer", "int64", "float", "float64", "number")
+            )
+            for op in self.ops
+        )
+
     def to_dict(self) -> dict:
         out: dict[str, Any] = {}
         if self.rename_to is not None:
             out["rename_to"] = self.rename_to
+        if self.currency:
+            out["currency"] = self.currency
         if self.ops:
             out["ops"] = [op_to_compact(op) for op in self.ops]
         return out
@@ -149,7 +172,12 @@ class ColumnRecipe:
                 raise RecipeError(f"Op {key!r} in column {source!r} is not a column op.")
             ops.append(normalize_op(key, value))
 
-        return cls(source=source, rename_to=rename_to, ops=ops)
+        currency = raw.get("currency")
+        if currency is not None:
+            if not isinstance(currency, str) or currency.upper() not in _KNOWN_CODES:
+                raise RecipeError(f"Column {source!r} currency must be a supported ISO code, got {currency!r}.")
+            currency = currency.upper()
+        return cls(source=source, rename_to=rename_to, ops=ops, currency=currency)
 
 
 @dataclass
@@ -209,17 +237,14 @@ class Recipe:
             out["source_fingerprint"] = self.source_fingerprint
         if self.columns:
             out["columns"] = {c.source: c.to_dict() for c in self.columns}
-        # Serialise dedup at top level (readable); anything else under frame_ops.
-        other_frame_ops = []
-        for op in self.frame_ops:
-            if op.name == "dedup":
-                compact = op_to_compact(op)
-                # compact is either "dedup" (all defaults) or {"dedup": {...}}
-                out["dedup"] = compact[op.name] if isinstance(compact, dict) else True
-            else:
-                other_frame_ops.append(op_to_compact(op))
-        if other_frame_ops:
-            out["frame_ops"] = other_frame_ops
+        # Top-level dedup is a shorthand for the *first* frame op.
+        frame_ops = self.frame_ops
+        if frame_ops and frame_ops[0].name == "dedup":
+            compact = op_to_compact(frame_ops[0])
+            out["dedup"] = compact["dedup"] if isinstance(compact, dict) else True
+            frame_ops = frame_ops[1:]
+        if frame_ops:
+            out["frame_ops"] = [op_to_compact(op) for op in frame_ops]
         if self.validations:
             out["validate"] = [v.to_dict() for v in self.validations]
         if self.meta:
@@ -296,8 +321,8 @@ class Recipe:
 
         frame_ops: list[Op] = []
         # Top-level `dedup:` sugar (bare list, mapping, or `true`).
-        if "dedup" in raw and raw["dedup"] is not None:
-            dv = raw["dedup"]
+        dv = raw.get("dedup")
+        if dv is not None and dv is not False:
             frame_ops.append(normalize_op("dedup", None if dv is True else dv))
         raw_frame_ops = raw.get("frame_ops", []) or []
         if isinstance(raw_frame_ops, (list, tuple)):
@@ -318,6 +343,13 @@ class Recipe:
         meta = raw.get("meta", {}) or {}
         if not isinstance(meta, dict):
             raise RecipeError(f"The recipe 'meta' section must be a mapping, got {meta!r}.")
+        # Older generated recipes wrote the sole currency only in the output label.
+        # Recover unambiguous numeric plans without guessing for human-authored recipes.
+        author = str(meta.get("generated_by", ""))
+        if author == "rules" or author.startswith("llm:"):
+            for col in columns:
+                if col.currency is None and col.parses_amount():
+                    col.currency = col.named_currency()
 
         return cls(
             version=version,

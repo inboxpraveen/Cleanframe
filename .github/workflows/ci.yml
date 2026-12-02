@@ -199,6 +199,10 @@ jobs:
           python -m pip install --upgrade pip build twine
           python -m build
           twine check dist/*
+      - name: Exercise the published quickstart from the wheel
+        run: |
+          python -m pip install dist/*.whl
+          python scripts/check_quickstart.py
       - name: Refuse stray files in the sdist
         run: |
           set -euo pipefail

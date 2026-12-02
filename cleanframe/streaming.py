@@ -55,7 +55,10 @@ def is_op_streamable(op) -> bool:
     if op.name == "cast":
         return str(op.params.get("to", "")).lower() not in ("category", "datetime", "date")
     if op.name == "parse_date":
-        return bool(op.params.get("formats"))  # inference over the series is order-dependent
+        # A raw datetime column's CSV spelling depends on all its timestamps:
+        # a midnight alone prints as a date, or with a time if another row has one.
+        raw = str(op.params.get("output", "")).lower() in ("datetime", "raw", "none")
+        return bool(op.params.get("formats")) and not raw
     if op.name == "fill_na":
         return op.params.get("strategy") in (None, "zero", "empty")  # constant fill only
     if op.name in _STREAMABLE_OPS:
@@ -89,6 +92,12 @@ def check_streamable(recipe: Recipe) -> None:
     for col in recipe.columns:
         for op in col.ops:
             if not is_op_streamable(op):
+                if op.name == "parse_date":
+                    raise CleanFrameError(
+                        f"Recipe is not streamable: parse_date on {col.source!r} requires "
+                        "explicit input formats and a text output format (e.g. %Y-%m-%d). "
+                        "Use apply_recipe() for inferred formats or raw datetime output."
+                    )
                 raise CleanFrameError(
                     f"Recipe is not streamable: op {op.name!r} on column {col.source!r} needs the "
                     "whole column (global state). Run it whole-frame with apply_recipe(), or split "
@@ -215,6 +224,7 @@ class _Scan:
     rows: int
     #: per parse_date source column: the values its formats did not parse, every chunk
     unparsed: dict
+    currencies: dict[str, set[str]]
 
 
 def _scan(recipe: Recipe, in_path: Path, chunksize: int, kwargs: dict, *, formats: bool) -> _Scan:
@@ -226,10 +236,12 @@ def _scan(recipe: Recipe, in_path: Path, chunksize: int, kwargs: dict, *, format
     fixes both: dtypes are the ones the whole file infers, and drift covers every row.
     """
     from .drift import UnparsedDates, _date_ops, unparsed_dates
+    from .ops import observed_currencies
 
     seen: dict[str, set[str]] = {}
     rows = 0
     date_ops = list(_date_ops(recipe)) if formats else []
+    currencies: dict[str, set[str]] = {c.source: set() for c in recipe.columns if formats and c.currency}
     unparsed: dict[str, UnparsedDates] = {}
     _check_row_widths(in_path, kwargs)
     scan_kwargs = {k: v for k, v in kwargs.items() if k != "dtype"}
@@ -246,17 +258,26 @@ def _scan(recipe: Recipe, in_path: Path, chunksize: int, kwargs: dict, *, format
         for src, op in date_ops:
             if src in chunk.columns:
                 unparsed.setdefault(str(src), UnparsedDates()).add(unparsed_dates(chunk[src], op))
+        for src, codes in currencies.items():
+            if src in chunk.columns:
+                codes.update(observed_currencies(chunk[src]))
     dtypes = {col: _merge_dtype(col, names) for col, names in seen.items()}
-    return _Scan(dtypes=dtypes, rows=rows, unparsed=unparsed)
+    return _Scan(dtypes=dtypes, rows=rows, unparsed=unparsed, currencies=currencies)
 
 
 def _whole_file_drift(head_report: Any, scan: _Scan, recipe: Recipe, source: str) -> Any:
     """Head-sample drift, with dtype / row-count / format findings widened to every row."""
     from ._util import canonicalize_dtype
-    from .drift import DriftFinding, DriftReport, _learned_shapes, format_drift_finding
+    from .drift import (
+        DriftFinding,
+        DriftReport,
+        _learned_shapes,
+        currency_drift_finding,
+        format_drift_finding,
+    )
     from .types import Severity
 
-    widened = {"dtype_change", "format_drift", "row_count_change"}
+    widened = {"dtype_change", "format_drift", "number_format_drift", "row_count_change", "currency_change"}
     report = DriftReport(
         findings=[f for f in head_report.findings if f.kind not in widened], source=source
     )
@@ -280,6 +301,11 @@ def _whole_file_drift(head_report: Any, scan: _Scan, recipe: Recipe, source: str
         finding = format_drift_finding(col, seen, _learned_shapes(recipe, col))
         if finding is not None:
             report.findings.append(finding)
+    for column in recipe.columns:
+        if column.currency:
+            finding = currency_drift_finding(column.source, column.currency, scan.currencies[column.source])
+            if finding is not None:
+                report.findings.append(finding)
     expected_rows = fp.get("row_count")
     try:
         if expected_rows is not None and int(expected_rows) != scan.rows:
@@ -294,6 +320,30 @@ def _whole_file_drift(head_report: Any, scan: _Scan, recipe: Recipe, source: str
     except (TypeError, ValueError):
         pass
     return report
+
+
+def _number_findings(recipe: Recipe, path: Path, scan: _Scan, kwargs: dict, chunksize: int):
+    from .drift import NumberFormatSample
+
+    # With inferred types a numeric-looking chunk can belong to a text column.
+    # Use the final, pinned dtype so the check sees the same strings as replay.
+    samples = [
+        NumberFormatSample(col.source, op.params)
+        for col in recipe.columns if scan.dtypes.get(col.source) == "object"
+        for op in col.ops if op.name == "parse_number"
+    ]
+    if not samples:
+        return []
+    columns = list(dict.fromkeys(s.column for s in samples))
+    read = {**kwargs, "dtype": str, "usecols": columns}
+    with pd.read_csv(path, chunksize=chunksize, **read) as reader:
+        for chunk in _iter_chunks(reader, path, chunksize):
+            for sample in samples:
+                if sample.remaining:
+                    sample.observe(chunk[sample.column])
+            if not any(sample.remaining for sample in samples):
+                break
+    return [finding for s in samples if (finding := s.finding()) is not None]
 
 
 def _stream_read_kwargs(recipe: Recipe) -> dict:
@@ -398,6 +448,17 @@ def stream_apply(
     if not in_path.is_file():
         raise CleanFrameError(f"Input path is not a file (is it a directory?): {in_path}")
     out_path = check_output_target(out_path, in_path, overwrite=overwrite)
+    q_path = (
+        check_output_target(quarantine_path, in_path, overwrite=overwrite)
+        if quarantine_path is not None else None
+    )
+    if q_path is not None and q_path.resolve() == out_path.resolve():
+        raise CleanFrameError("Cleaned output and quarantine must have different paths.")
+    for target in (out_path, q_path):
+        if target is not None and target.suffix.lower() not in _CSV_STREAM_SUFFIXES:
+            raise CleanFrameError(
+                f"Streaming writes CSV or TSV output, not {target.suffix!r}: {target}."
+            )
     suffix = in_path.suffix.lower()
     if suffix not in _CSV_STREAM_SUFFIXES:
         raise CleanFrameError(
@@ -410,6 +471,8 @@ def stream_apply(
             f"on_drift must be one of ['error', 'warn', 'ignore'], got {on_drift!r}."
         )
     read_kwargs = _stream_read_kwargs(recipe)
+    if suffix == ".tsv":
+        read_kwargs.setdefault("sep", "\t")
     has_fp = bool(recipe.source_fingerprint)
     if check_drift and not has_fp:
         warnings.warn(
@@ -442,6 +505,7 @@ def stream_apply(
         drift = _whole_file_drift(
             detect_drift(head, recipe, source=str(in_path)), scan, recipe, str(in_path)
         )
+        drift.findings.extend(_number_findings(recipe, in_path, scan, read_kwargs, chunksize))
         if drift.has_drift and (on_drift == "error" or mode is Mode.STRICT):
             raise DriftError(drift.render(), report=drift)
         if drift.has_drift and on_drift == "warn":
@@ -449,11 +513,8 @@ def stream_apply(
 
     logger.info("streaming %s -> %s in chunks of %d row(s)", in_path, out_path, chunksize)
     summary = StreamSummary(out_path=Path(out_path))
-    q_path = (
-        check_output_target(quarantine_path, in_path, overwrite=overwrite)
-        if quarantine_path
-        else None
-    )
+    data_sep = "\t" if out_path.suffix.lower() == ".tsv" else ","
+    quarantine_sep = "\t" if q_path is not None and q_path.suffix.lower() == ".tsv" else ","
     q_tmp = Path(str(q_path) + ".cf-tmp") if q_path is not None else None
     q_written = False
     first = True
@@ -484,7 +545,7 @@ def stream_apply(
             cleaned = sanitize_dataframe_for_csv(result.dataframe)
             cleaned.to_csv(
                 tmp_out, mode="w" if first else "a", header=first, index=False,
-                encoding="utf-8", lineterminator="\n",
+                encoding="utf-8", lineterminator="\n", sep=data_sep,
             )
             summary.rows_in += len(chunk)
             summary.rows_out += len(cleaned)
@@ -498,7 +559,7 @@ def stream_apply(
                 q = sanitize_dataframe_for_csv(result.quarantine)
                 q.to_csv(
                     q_tmp, mode="w" if not q_written else "a", header=not q_written,
-                    index=False, encoding="utf-8", lineterminator="\n",
+                    index=False, encoding="utf-8", lineterminator="\n", sep=quarantine_sep,
                 )
                 q_written = True
             first = False
@@ -509,11 +570,11 @@ def stream_apply(
             cols = list(read_kwargs.get("usecols") or [])
             if not cols:
                 try:
-                    cols = list(pd.read_csv(in_path, nrows=0, **head_kwargs).columns)
+                    cols = list(pd.read_csv(in_path, **{**read_kwargs, "nrows": 0}).columns)
                 except Exception:  # noqa: BLE001
                     cols = [c.source for c in recipe.columns]
             pd.DataFrame(columns=cols).to_csv(
-                tmp_out, index=False, encoding="utf-8", lineterminator="\n"
+                tmp_out, index=False, encoding="utf-8", lineterminator="\n", sep=data_sep
             )
 
         os.replace(tmp_out, out_path)

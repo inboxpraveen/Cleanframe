@@ -13,6 +13,10 @@ This page covers scale, safety, and operational practices for production dataset
 
 Never call an LLM on every nightly batch. Plan once; replay forever.
 
+Replay the reviewed draft against a known batch before merging it. A draft
+with `meta.unresolved_drift` still stops on the incoming file. Restore the
+expected input or update the contract and review the new recipe.
+
 ## Scale & memory
 
 | Concern | Default behaviour | Knob |
@@ -41,7 +45,7 @@ result = cf.clean(df, options={"max_diff_changes": None})
 
 `stream_apply(recipe, in_path, out_path, chunksize=100_000)` (CLI `apply FILE --recipe R --chunksize N`) replays a recipe over a CSV in chunks — peak memory tracks `chunksize`, not file size (measured: 600k rows × 5 columns at `chunksize=50_000` peaked at ≈ 270 MB RSS, of which ≈ 90 MB is the Python + pandas + CleanFrame baseline; 1M and 3M rows at `chunksize=100_000` peaked at ≈ 530–590 MB, so the bound holds but scales with chunk size **and column count** — re-measure on your own schema). Only **row-independent** recipes stream; global ops (dedup, `fill_na` with mean/median/mode/ffill/bfill, `category`/`datetime`/`date` casts, format-less `parse_date`, the `unique` validator, unknown custom ops) are refused with a named error. `check_streamable(recipe)` is the pre-flight; drift is checked over every row before any output is written.
 
-Streaming reads the file **twice**. Chunked reads must agree on column types, or a
+Streaming first scans the input, then replays the recipe. Chunked reads must agree on column types, or a
 later chunk can infer a different type from an earlier one and render the same
 value differently (`2` vs `2.0`). The first pass is a bounded-memory scan that
 learns the types a whole-frame read would infer (an integer column with a blank
@@ -55,6 +59,14 @@ whole-frame replay in every drift mode (including `on_drift="warn"` /
 the chunk, never a raw pandas exception. A column that mixes booleans with
 blanks or other values across chunks has no chunk-independent equivalent and is
 refused (run it whole-frame).
+
+For `parse_number`, replay also checks the first 20,000 non-null values of each
+relevant text column for a changed decimal or thousands convention. The streaming
+reader examines that sample using the final column types, before opening its output.
+`parse_date` keeps each timestamp's local clock when dropping a time zone, including
+when successive rows have different offsets. Streamed dates need explicit input
+formats and a text output format. Use whole-frame replay for raw datetime output.
+Both cleaned data and quarantine support comma-separated CSV or tab-separated TSV.
 
 The output file is written to a temporary sibling and moved into place only
 after the whole stream succeeds; a quarantine file is written **only** when you
@@ -127,7 +139,9 @@ the recipe's `read:` section.
 
 **Exports joined together.** Rows that repeat the header row are warned about with the
 `skiprows=[...]` (CLI `--skiprows 81,`) that skips them — they would otherwise be cleaned as
-data. **JSON Lines** saved with a `.json` name are read line by line. A file that is not a
+data. **JSON and JSON Lines** preserve quoted identifiers and date strings, numeric
+values, booleans and nulls on read. Use `.jsonl` or `.ndjson` for one record
+per line. JSON Lines saved as `.json` are also recognized on read. A file that is not a
 workbook at all — an HTML table saved as `.xls` (common in bank and ERP exports), a
 password-protected workbook, a zip without workbook parts — says what it is instead of a
 pandas error.
@@ -238,7 +252,7 @@ Branch on these in a scheduler or CI job rather than parsing stdout:
 | `70` | Internal error (a bug — re-run with `--debug` for a traceback) |
 | `130` | Interrupted |
 
-`suggest` exits `3` when it finds drift and was not given `--update`.
+`suggest` exits `3` for detected drift, including unresolved findings after `--update`.
 
 ## CI pattern
 

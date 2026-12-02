@@ -23,7 +23,7 @@ from ._util import best_match, canonicalize_dtype, similarity
 from .errors import CleanFrameError
 from .fingerprint import DEFAULT_SAMPLE_ROWS, fingerprint_dataframe
 from .llm import _sketch
-from .ops import parse_dates_to_datetime
+from .ops import observed_currencies, parse_dates_to_datetime
 from .recipe import Recipe
 from .types import Severity
 
@@ -38,12 +38,14 @@ class DriftFinding:
     column: str | None = None
     suggestion: str | None = None
     evidence: dict = field(default_factory=dict)
+    sheet: str | None = None
 
 
 @dataclass
 class DriftReport:
     findings: list[DriftFinding] = field(default_factory=list)
     source: str | None = None
+    recovery: str = "Run `cleanframe suggest <file> --recipe <recipe.yaml> --update` to review a patch."
 
     @property
     def has_drift(self) -> bool:
@@ -68,9 +70,7 @@ class DriftReport:
             lines.append(f"  • {f.message}")
             if f.suggestion:
                 lines.append(f"    ↳ {f.suggestion}")
-        lines.append(
-            "  Run `cleanframe suggest <file> --recipe <recipe.yaml> --update` to review a patch."
-        )
+        lines.append(f"  {self.recovery}")
         return "\n".join(lines)
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
@@ -100,18 +100,30 @@ def detect_drift(df: pd.DataFrame, recipe: Recipe, *, source: str | None = None)
     missing = [c for c in expected_cols if c not in actual_cols] if expected_cols else []
     new = [c for c in actual_cols if c not in expected_cols] if expected_cols else []
 
-    # -- new columns: try to explain each as a rename ------------------
+    # A canonical output name can explain a replacement header, but only if its
+    # source actually disappeared. Competing replacements need a human decision.
+    renames = recipe.rename_map()
+    candidates: dict[str, list[tuple[str, str, float]]] = {}
+    uses: dict[str, int] = {}
     for col in new:
-        candidate, score = best_match(col, missing + [c.output_name for c in recipe.columns])
-        if candidate and score >= _RENAME_CONFIDENCE:
+        candidates[col] = []
+        for src in missing:
+            label, score = best_match(col, [src, renames.get(src, src)])
+            if label is not None and score >= _RENAME_CONFIDENCE:
+                candidates[col].append((src, label, score))
+                uses[src] = uses.get(src, 0) + 1
+    for col in new:
+        matches = candidates[col]
+        if len(matches) == 1 and uses[matches[0][0]] == 1:
+            src, label, score = matches[0]
             report.findings.append(
                 DriftFinding(
                     kind="renamed_column",
-                    message=f'Column "{col}" is new — {score:.0%} match to recipe column "{candidate}"',
+                    message=f'Column "{col}" is new — {score:.0%} match to "{label}" for missing source "{src}"',
                     severity=Severity.WARNING,
                     column=col,
-                    suggestion=f'If "{col}" replaces "{candidate}", update the recipe to map it.',
-                    evidence={"match": candidate, "score": round(score, 3)},
+                    suggestion=f'If "{col}" replaces "{src}", update the recipe to map it.',
+                    evidence={"source": src, "match": label, "score": round(score, 3)},
                 )
             )
         else:
@@ -127,7 +139,7 @@ def detect_drift(df: pd.DataFrame, recipe: Recipe, *, source: str | None = None)
             )
 
     # -- missing columns not explained by a rename --------------------
-    explained = {f.evidence.get("match") for f in report.by_kind("renamed_column")}
+    explained = {f.evidence["source"] for f in report.by_kind("renamed_column")}
     for col in missing:
         if col in explained:
             continue
@@ -367,11 +379,28 @@ def format_drift_finding(src: str, seen: UnparsedDates, learned: dict[str, float
     )
 
 
+def currency_drift_finding(column: str, expected: str, observed: set[str]) -> DriftFinding | None:
+    unexpected = sorted(observed - {expected})
+    if not unexpected:
+        return None
+    return DriftFinding(
+        kind="currency_change",
+        message=f"Column {column!r}: expected currency {expected}, found {', '.join(unexpected)}.",
+        column=column,
+        suggestion="Re-plan on the new currencies or keep a currency column with the numeric amount.",
+        evidence={"expected": expected, "unexpected": unexpected},
+    )
+
+
 def _detect_format_drift(df: pd.DataFrame, recipe: Recipe, report: DriftReport) -> None:
     for col_recipe in recipe.columns:
         src = col_recipe.source
         if src not in df.columns:
             continue
+        if col_recipe.currency:
+            currency_finding = currency_drift_finding(src, col_recipe.currency, observed_currencies(df[src]))
+            if currency_finding:
+                report.findings.append(currency_finding)
         for op in col_recipe.ops:
             if op.name == "parse_number":
                 _detect_number_drift(df[src], src, op.params, report)
@@ -390,49 +419,63 @@ _NUMBER_DRIFT_BLOCK_RATE = 0.05
 _NUMBER_SAMPLE = 20_000
 
 
-def _detect_number_drift(series: pd.Series, src: str, params: dict, report: DriftReport) -> None:
-    """Flag a column whose numbers no longer fit the recipe's ``parse_number`` format.
+@dataclass
+class NumberFormatSample:
+    """Count digit-bearing strings rejected by one parse_number op, in file order."""
 
-    Without this a European ``1.200,50`` replayed through a ``.``-decimal recipe is a
-    silent-wrong-number risk. Only values that *contain a digit* and still fail to
-    parse count — ``N/A`` and blanks are missing data, not a new format.
-    """
-    from ._numparse import parse_number_text
+    column: str
+    params: dict
+    remaining: int = _NUMBER_SAMPLE
+    numeric: int = 0
+    rejected: int = 0
+    examples: list[str] = field(default_factory=list)
 
-    decimal = str(params.get("decimal", "."))
-    thousands = str(params.get("thousands", ","))
-    symbols = tuple(str(x) for x in (params.get("symbols") or ()))
-    values = [v for v in series.dropna().head(_NUMBER_SAMPLE).tolist() if isinstance(v, str)]
-    numeric = [v for v in values if any(ch.isdigit() for ch in v)]
-    if not numeric:
-        return
-    rejected = [
-        v for v in numeric if math.isnan(parse_number_text(v, decimal, thousands, symbols))
-    ]
-    if not rejected:
-        return
-    rate = len(rejected) / len(numeric)
-    examples = [str(v) for v in rejected[:3]]
-    # A share alone is too twitchy on a small file (one "$10-20" in 20 rows is 5%): a stop
-    # needs a few offenders, or most of the column.
-    blocking = rate >= 0.5 or (rate >= _NUMBER_DRIFT_BLOCK_RATE and len(rejected) >= 3)
-    report.findings.append(
-        DriftFinding(
+    def observe(self, series: pd.Series) -> None:
+        from ._numparse import parse_number_text
+
+        values = series.dropna().head(self.remaining)
+        self.remaining -= len(values)
+        decimal = str(self.params.get("decimal", "."))
+        thousands = str(self.params.get("thousands", ","))
+        symbols = tuple(str(s) for s in self.params.get("symbols") or ())
+        for value in values:
+            if isinstance(value, str) and any(ch.isdigit() for ch in value):
+                self.numeric += 1
+                if math.isnan(parse_number_text(value, decimal, thousands, symbols)):
+                    self.rejected += 1
+                    if len(self.examples) < 3:
+                        self.examples.append(value)
+
+    def finding(self) -> DriftFinding | None:
+        if not self.rejected:
+            return None
+        rate = self.rejected / self.numeric
+        blocking = rate >= 0.5 or (rate >= _NUMBER_DRIFT_BLOCK_RATE and self.rejected >= 3)
+        decimal = self.params.get("decimal", ".")
+        thousands = self.params.get("thousands", ",")
+        return DriftFinding(
             kind="number_format_drift",
             message=(
-                f'{len(rejected)} of {len(numeric)} numeric value(s) in "{src}" do not fit the '
+                f'{self.rejected} of {self.numeric} numeric value(s) in "{self.column}" do not fit the '
                 f"recipe's number format (decimal {decimal!r}, thousands {thousands!r}; "
-                f"new: {examples[0]!r})"
+                f"new: {self.examples[0]!r})"
             ),
             severity=Severity.WARNING if blocking else Severity.INFO,
-            column=src,
+            column=self.column,
             suggestion=(
                 "Set the op's decimal/thousands to the new convention "
                 "(e.g. decimal: ',' thousands: '.') or re-plan."
             ),
-            evidence={"count": len(rejected), "rate": round(rate, 4), "examples": examples},
+            evidence={"count": self.rejected, "rate": round(rate, 4), "examples": self.examples},
         )
-    )
+
+
+def _detect_number_drift(series: pd.Series, src: str, params: dict, report: DriftReport) -> None:
+    sample = NumberFormatSample(src, params)
+    sample.observe(series)
+    finding = sample.finding()
+    if finding is not None:
+        report.findings.append(finding)
 
 
 def _closest_hint(col: str, candidates: list[str]) -> str | None:

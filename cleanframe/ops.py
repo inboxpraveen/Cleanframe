@@ -39,6 +39,7 @@ from ._numparse import (
     split_number_unit,
 )
 from ._textparse import (
+    check_currency_text,
     detect_currency_text,
     map_exact,
     map_folded,
@@ -979,25 +980,28 @@ def _reconcile_date_formats(formats: list[str], dayfirst: bool) -> list[str]:
     return [f for f in formats if f not in drop]
 
 
-def _naive_datetimes(series: pd.Series) -> pd.Series:
-    """Force a parse result to tz-naive ``datetime64[ns]``.
+def _naive_datetimes(series: pd.Series, **options) -> pd.Series:
+    """Parse each value to its local wall-clock, independent of other rows' offsets."""
+    import warnings
 
-    A value carrying an offset (``2024-01-01T10:00:00Z``) parses to a tz-aware series,
-    which cannot be stored in a tz-naive one: older pandas silently turns the column to
-    ``object`` and the following ``.dt`` access then fails. A column with one offset
-    keeps its local wall-clock; a column mixing offsets has no single wall-clock, so
-    it is converted to UTC.
-    """
-    if getattr(series.dtype, "tz", None) is not None:
-        # Keep the wall-clock the file shows: 2024-01-01T02:00+05:30 is 2024-01-01,
-        # not the UTC calendar day before it.
-        return series.dt.tz_localize(None)
-    if not pd.api.types.is_datetime64_any_dtype(series.dtype):
-        converted = pd.to_datetime(series, errors="coerce", utc=True)
-        if getattr(converted.dtype, "tz", None) is not None:
-            converted = converted.dt.tz_convert("UTC").dt.tz_localize(None)
-        return converted
-    return series
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*mixed time zones.*", category=FutureWarning)
+        try:
+            parsed = pd.to_datetime(series, errors="coerce", **options)
+        except ValueError as exc:
+            # pandas 3 rejects mixed offsets; older versions returned object dtype.
+            if "mixed timezone" not in str(exc).lower():
+                raise
+        else:
+            if pd.api.types.is_datetime64_any_dtype(parsed.dtype):
+                return parsed.dt.tz_localize(None)
+
+    # Do not convert via UTC: doing so would move an early morning in +05:30
+    # onto the previous calendar day only when another row uses a different offset.
+    values = [
+        pd.to_datetime(value, errors="coerce", **options).tz_localize(None) for value in series
+    ]
+    return pd.Series(values, index=series.index, dtype="datetime64[ns]")
 
 
 def parse_dates_to_datetime(
@@ -1050,7 +1054,7 @@ def _parse_dates_core(
         mask = result.isna() & series.notna()
         if not mask.any():
             break
-        parsed = _naive_datetimes(pd.to_datetime(series[mask], format=fmt, errors="coerce"))
+        parsed = _naive_datetimes(series[mask], format=fmt)
         result.loc[mask] = parsed
 
     if flex_fallback:
@@ -1060,11 +1064,10 @@ def _parse_dates_core(
 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")  # the dayfirst inference warning is expected here
-                flex = pd.to_datetime(
-                    series[remaining], errors="coerce", dayfirst=dayfirst, yearfirst=yearfirst
+                result.loc[remaining] = _naive_datetimes(
+                    series[remaining], dayfirst=dayfirst, yearfirst=yearfirst
                 )
-            result.loc[remaining] = _naive_datetimes(flex)
-    return _naive_datetimes(result)
+    return result
 
 
 @register_op(
@@ -1223,6 +1226,20 @@ _KNOWN_CODES = frozenset(CURRENCY_SYMBOLS.values()) | frozenset(CURRENCY_WORDS.v
 }
 
 
+def check_column_currency(series: pd.Series, currency: str) -> None:
+    """Validate the source unit before a transform can erase it."""
+    try:
+        map_pure(series, lambda v: check_currency_text(
+            v, currency, _CURRENCY_ITEMS, _CURRENCY_WORD_ITEMS, _KNOWN_CODES
+        ))
+    except ValueError as exc:
+        raise OpError(f"Column {series.name!r}: {exc}") from exc
+
+
+def observed_currencies(series: pd.Series) -> set[str]:
+    return set(map_pure(series, lambda v: _detect_currency_scalar(v, None)).dropna().unique())
+
+
 def _compact_extract_currency(p: dict) -> Any:
     if p.get("default") is None:
         return p.get("to")
@@ -1271,7 +1288,8 @@ def _column_names(values: Any, op: str) -> list[str]:
 
 
 def _coerce_dedup(raw: Any) -> dict:
-    raw = raw or {}
+    if raw is None:
+        raw = {}
     if isinstance(raw, (list, tuple)):
         return {"subset": _column_names(raw, "dedup"), "keep": "first", "ignore_case": False}
     if not isinstance(raw, dict):

@@ -82,3 +82,28 @@ def test_load_recipe_detects_single_vs_workbook(tmp_path):
     sp = tmp_path / "single.recipe.yaml"
     single.recipe.save(sp)
     assert isinstance(cf.load_recipe(sp), cf.Recipe)
+
+
+@pytest.mark.parametrize("policy", ["error", "warn", "ignore"])
+def test_missing_recipe_sheet_is_drift_even_under_strict_override(policy):
+    frames = {"Orders": pd.DataFrame({"id": [1]}), "Notes": pd.DataFrame({"note": ["x"]})}
+    recipe = cf.clean_workbook(frames, sheets=["Orders"]).recipe
+    renamed = {"Purchases": frames["Orders"], "Notes": frames["Notes"]}
+    with pytest.raises(cf.DriftError) as caught:
+        cf.apply_workbook(renamed, recipe, mode="strict", on_drift=policy)
+    finding, = caught.value.report.by_kind("missing_sheet")
+    assert finding.sheet == "Orders" and "Purchases" in finding.message
+    assert "sheets mapping" in str(caught.value)
+    assert "cleanframe suggest" not in str(caught.value)
+
+    # Deliberately skipped drift checks and permissive drift modes still work.
+    assert cf.apply_workbook(renamed, recipe, check_drift=False).drift is None
+    if policy == "error":
+        with pytest.raises(cf.DriftError):
+            cf.apply_workbook(renamed, recipe)
+    elif policy == "warn":
+        with pytest.warns(cf.CleanFrameWarning, match="Orders"):
+            assert cf.apply_workbook(renamed, recipe, on_drift=policy).drift.has_drift
+    else:
+        replay = cf.apply_workbook(renamed, recipe, on_drift=policy)
+        assert replay.drift.has_drift and list(replay.untouched) == list(renamed)

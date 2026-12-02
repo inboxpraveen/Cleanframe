@@ -19,7 +19,7 @@ import pandas as pd
 from ._util import DEFAULT_MAX_DIFF_CHANGES
 from .diff import CellDiff, compute_diff
 from .errors import CleanFrameWarning, ExecutionError
-from .ops import apply_column_op, apply_frame_op
+from .ops import apply_column_op, apply_frame_op, check_column_currency
 from .recipe import Recipe
 from .types import Mode
 from .validate import ValidationResult, apply_validations
@@ -111,6 +111,8 @@ def execute(
             continue
 
         series = work[src]
+        if col_recipe.currency:
+            check_column_currency(series, col_recipe.currency)
         na_before = int(series.isna().sum())
         emitted: dict[str, pd.Series] = {}
         intentional = 0  # cells a to_na op deliberately marked missing
