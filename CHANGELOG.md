@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Single-currency recipes check currency identity before converting amounts.
+  Mixed-currency planning retains the currency for each row.
+- Saving a recipe preserves the order of frame operations and repeated deduplication
+  steps. `dedup: false` disables the top-level deduplication step.
+- Explicit schema aliases, required fields and user-declared constraints are
+  enforced during planning and replay, including for model-authored plans.
+- Drift recovery matches replacement headers to missing sources and keeps
+  unresolved changes visible in the draft. `suggest --update` exits `3` when
+  a draft still needs attention.
+- Streaming and whole-frame replay use the same number-format drift criteria.
+  Explicitly formatted timestamps retain the local calendar date across UTC offsets.
+- Missing workbook tabs stop default replay. Workbook CLI summaries include
+  per-sheet and total counts, and the Action verifies the quarantine gate.
+- JSON and JSON Lines preserve string identifiers and other scalar types at
+  ingestion. The installed-package quickstart runs against the release wheel in CI.
+
 ## [0.6.0] — 2026-10-26
 
 Reasoning models, Liquid AI's d1-ultra, and files as people really send them. Six current

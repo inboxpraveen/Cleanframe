@@ -16,7 +16,7 @@ import pandas as pd
 
 from .._util import sample_non_null, snake_case, token_set
 from ..issues import Issues, _cap_examples
-from ..ops import _detect_currency_scalar, _parse_number_scalar
+from ..ops import _parse_number_scalar, observed_currencies
 from ..types import Op, Severity
 from .base import DetectorContext, detector
 
@@ -89,7 +89,8 @@ def detect_currency(series: pd.Series, ctx: DetectorContext) -> Issues:
         return issues
 
     values = [v if isinstance(v, str) else str(v) for v in sample_non_null(series)]
-    codes = {c for c in (_detect_currency_scalar(v, None) for v in values) if isinstance(c, str)}
+    # Putting a unit in the output name asserts that it applies to every amount.
+    codes = observed_currencies(series)
 
     if _only_ambiguous_grouping(values):
         # "€1.234" is 1234 in German data and 1.234 in Irish data. A 1000x error is worse

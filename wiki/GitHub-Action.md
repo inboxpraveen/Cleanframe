@@ -63,8 +63,8 @@ Without it they go to a scratch directory that is deleted with the job.
 | `recipe` | *(required)* | The committed recipe YAML. One recipe per step |
 | `out-dir` | *(empty)* | Where to write the cleaned data. Two inputs with the same stem are refused rather than overwriting each other |
 | `mode` | `review` | `review`, `auto` or `strict` (see [Modes](CLI#modes)) |
-| `on-drift` | `error` | `error` stops a drifted file (exit `3`). `warn` passes `--force`, applies the file and reports the drift without failing. `mode: strict` stops on drift regardless |
-| `fail-on-quarantine` | `false` | `true` fails a file whose rows were quarantined (reported as exit `4`) |
+| `on-drift` | `error` | `error` stops a drifted file (exit `3`). `warn` passes `--force` and continues to validation in review and auto mode. Successful replay reports the drift. `mode: strict` stops on drift regardless |
+| `fail-on-quarantine` | `false` | `true` fails a file whose rows were quarantined (exit `4`), and fails with exit `1` if the installed CLI omits a usable quarantine count |
 | `cleanframe-version` | *(empty)* | An exact version (`0.5.0`), a specifier (`>=0.5,<0.6`) or `latest`. Empty matches the action's ref. The minimum is `0.4.0` |
 | `python-version` | `"3.12"` | 3.10 or later. Quote it, because YAML reads `3.10` as `3.1`. Empty uses the runner's `python3`/`python` |
 | `extra-packages` | *(empty)* | Extra pip requirements: `openpyxl` (Excel), `pyarrow` (Parquet), or a [plugin](Plugins) package |
@@ -142,6 +142,13 @@ through `env:` rather than pasting `${{ … }}` into the script.
 multi-sheet workbook with a [workbook recipe](Recipe-Specification) is replayed sheet by sheet
 and written back as `<stem>.clean.xlsx`.
 
+For workbooks the job totals aggregate every processed sheet. Open the results file's
+`payload.sheet_summaries` to locate quarantined rows or drift by tab. To inspect held
+rows locally, use `cf.apply_workbook(file, recipe).sheets[name].quarantine`.
+A missing or renamed recipe tab stops the check with exit `3`. Restore the tab or
+review its name and cleaning rules in the workbook recipe's `sheets` mapping.
+With `on-drift: warn`, available tabs are written and the `drift` output stays `true`.
+
 **Custom ops:** install the plugin with `extra-packages`. An entry-point plugin loads
 automatically. A plain module is named in `CLEANFRAME_PLUGINS` in the step's `env:`.
 
@@ -183,6 +190,8 @@ whose `--json` prints one summary for every run, failures included.
 | `Reading .xlsx requires an extra engine` (exit `1`) | Add `extra-packages: openpyxl`. Legacy `.xls` also needs `xlrd`, and `.parquet` needs `pyarrow` |
 | 💥 No JSON summary | The installed CleanFrame is older than 0.4.0, or crashed before printing. Check the collapsed log group for the file |
 | `on-drift: warn` still fails on drift | `mode: strict` always stops on drift |
+| `on-drift: warn` exits `4` for a missing column | Replay reached validation and the recipe requires that column. Restore the original input field, or review the recipe mapping for its new header before replaying |
+| Quarantine count unavailable (exit `1`) | A CLI version that omits workbook counts cannot evaluate `fail-on-quarantine`. Use a release that reports `rows_quarantined` for this file type |
 | `output … would be written by more than one input` | Two inputs share a stem under `out-dir`. Rename them or split the step |
 
 ## Limitations

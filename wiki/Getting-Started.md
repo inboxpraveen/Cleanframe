@@ -41,17 +41,17 @@ Or try it in the browser with nothing installed: https://inboxpraveen.github.io/
 Step by step, on the demo files (or on any CSV):
 
 ```bash
-cleanframe report examples/messy_customers.csv
+cleanframe report cleanframe-demo/messy_customers.csv
 ```
 
 Opens nothing automatically — it prints the path to an HTML report
-(`examples/messy_customers.report.html`) plus a quality score. Add `--open` to
+(`cleanframe-demo/messy_customers.report.html`) plus a quality score. Add `--open` to
 open it in a browser, or `-o PATH` to choose the output path. Then clean and save
 artifacts:
 
 ```bash
-cleanframe clean examples/messy_customers.csv \
-  --schema examples/customer.schema.yaml \
+cleanframe clean cleanframe-demo/messy_customers.csv \
+  --schema cleanframe-demo/customer.schema.yaml \
   --mode auto \
   --out-dir out/
 ```
@@ -81,8 +81,8 @@ The demo ends with:
 That row is not lost and not in the clean output — it is held aside. Ask for it:
 
 ```bash
-cleanframe clean examples/messy_customers.csv \
-  --schema examples/customer.schema.yaml \
+cleanframe clean cleanframe-demo/messy_customers.csv \
+  --schema cleanframe-demo/customer.schema.yaml \
   --mode auto \
   --out-dir out/ \
   --quarantine out/quarantined.csv
@@ -101,15 +101,11 @@ silently drops a row unless you write `on_fail: drop` yourself.
 ## 30-second Python demo
 
 ```python
-import pandas as pd
 import cleanframe as cf
 
-df = pd.read_csv("examples/messy_customers.csv")
-
 result = cf.clean(
-    df,
-    target_schema="examples/customer.schema.yaml",  # optional
-    # llm="anthropic/claude-sonnet-4-6",            # optional
+    "cleanframe-demo/messy_customers.csv",
+    target_schema="cleanframe-demo/customer.schema.yaml",
     mode="review",  # review | auto | strict
 )
 
@@ -123,7 +119,7 @@ quarantine = result.quarantine                  # 1 row that failed validation
 ## Replay next month (no LLM)
 
 ```bash
-cleanframe apply new_customers.csv \
+cleanframe apply cleanframe-demo/next_month_customers.csv \
   --recipe customer.recipe.yaml \
   --out clean.csv
 ```
@@ -133,9 +129,18 @@ the rows from the output. If columns renamed or formats drifted, `apply` stops
 with exit code `3` rather than cleaning with a stale recipe:
 
 ```bash
-cleanframe suggest new_customers.csv \
+cleanframe suggest cleanframe-demo/next_month_customers.csv \
   --recipe customer.recipe.yaml \
   --update
+```
+
+Review the changes in `customer.recipe.patched.yaml`. The bundled example resolves
+the renamed amount column and the new date format. Replay the reviewed draft:
+
+```bash
+cleanframe apply cleanframe-demo/next_month_customers.csv \
+  --recipe customer.recipe.patched.yaml \
+  --out clean.csv
 ```
 
 ## What "mode" means

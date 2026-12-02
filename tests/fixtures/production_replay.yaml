@@ -1,0 +1,87 @@
+# Each batch is replayed from Python, saved YAML, the CLI and the Action.
+# CSV recipes with row-independent operations are also replayed at two chunk sizes.
+valid:
+  input: |
+    account,amount
+    001,"1,200.50"
+    002,9.50
+  recipe: &amount_recipe
+    read: {text: true}
+    columns: {amount: {ops: [parse_number]}}
+    validate: [{column: amount, check: ">= 0"}]
+  expected: |
+    account,amount
+    001,1200.5
+    002,9.5
+quarantine:
+  input: |
+    account,amount
+    001,"1,200.50"
+    002,-9.50
+  recipe: *amount_recipe
+  held: ["002"]
+  expected: |
+    account,amount
+    001,1200.5
+late_numeric_drift:
+  header: account,amount
+  rows:
+    - [200, '001,"1,200.50"']
+    - [50, '002,"1.200,50"']
+  training: |
+    account,amount
+    001,"1,200.50"
+  recipe: *amount_recipe
+  drift: number_format_drift
+changed_currency:
+  training: |
+    amount
+    USD 10
+    USD 20
+  input: |
+    amount
+    EUR 10
+    EUR 20
+  drift: currency_change
+declared_alias:
+  schema: {columns: {customer_id: {aliases: [acct], required: true}}}
+  training: |
+    acct,batch
+    001,A
+    002,B
+  input: |
+    acct,batch
+    001,A
+    ,B
+  held: [""]  # the required key is missing in the quarantined row
+  expected: |
+    customer_id,batch
+    001,A
+similar_added_header:
+  training: |
+    email
+    " a@b.co "
+  input: |
+    email,email2
+    " a@b.co "," other@b.co "
+  suggest_update: true
+  drift: new_column
+dedup_after_drop:
+  input: |
+    order,batch
+    one,A
+    one,B
+    two,C
+  recipe: {frame_ops: [{drop_columns: [batch]}, dedup]}
+  streamable: false
+  expected: |
+    order
+    one
+    two
+json_identifier:
+  extension: json
+  input: '[{"sku":"000123","qty":2},{"sku":"000129","qty":5}]'
+  expected: |
+    sku,qty
+    000123,2
+    000129,5

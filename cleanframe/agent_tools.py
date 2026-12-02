@@ -98,7 +98,7 @@ HIDE_VALUES_ENV = "CLEANFRAME_AGENT_HIDE_VALUES"
 _HIDDEN = "<hidden>"
 
 #: File types ``apply_recipe`` may write (CleanFrame's writer dispatches on the suffix).
-DATA_SUFFIXES = (".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".parquet", ".json")
+DATA_SUFFIXES = (".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".parquet", ".json", ".jsonl", ".ndjson")
 _RECIPE_SUFFIXES = (".yaml", ".yml")
 
 #: One tool call at a time. MCP runs sync tools on worker threads, and the warning
@@ -780,7 +780,7 @@ def apply_recipe(
     Args:
         path: Data file to clean (absolute path recommended).
         recipe: Recipe YAML from suggest_recipe (or hand-written).
-        out: Cleaned data output: .csv, .tsv, .txt, .xlsx, .xlsm, .parquet or .json.
+        out: Cleaned data output: .csv, .tsv, .txt, .xlsx, .xlsm, .parquet, .json or .jsonl/.ndjson.
             Never the input file (always refused).
         mode: "review" (default), "auto", or "strict" (drift or any validation
             failure becomes an error).
@@ -920,6 +920,7 @@ def _check_drift(path: Any, recipe: Any, patched_recipe_out: Any) -> dict[str, A
     patched, report = suggest_update(str(src), loaded)
     changes = patched.meta.get("patched_for_drift")
     change_list = changes if isinstance(changes, list) else ([str(changes)] if changes else [])
+    unresolved = patched.meta.get("unresolved_drift", [])
     written = None
     if report.has_drift and patched_path is not None:
         yaml_text = patched.to_yaml()
@@ -930,6 +931,8 @@ def _check_drift(path: Any, recipe: Any, patched_recipe_out: Any) -> dict[str, A
         **base,
         "drift": _drift_dict(report),
         "patch_changes": change_list[:MAX_MAP_ENTRIES] if report.has_drift else [],
+        "unresolved_drift": unresolved[:MAX_DRIFT_FINDINGS],
+        "unresolved_drift_total": len(unresolved),
         "patched_recipe_path": written,
         "next_step": (
             "Drift found: stop and show the user these findings"
@@ -1232,7 +1235,7 @@ def _list_capabilities() -> dict[str, Any]:
         },
         "on_drift": ["error", "warn", "ignore"],
         "planner_options": dict(_OPTION_DOCS),
-        "read_formats": [".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".xls", ".parquet", ".json"],
+        "read_formats": [".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".xls", ".parquet", ".json", ".jsonl", ".ndjson"],
         "write_formats": list(DATA_SUFFIXES),
         "docs": "https://github.com/inboxpraveen/Cleanframe/blob/main/docs/recipe-spec.md",
     }

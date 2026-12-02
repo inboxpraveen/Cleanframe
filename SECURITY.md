@@ -2,11 +2,15 @@
 
 ## Supported versions
 
-| Version | Supported |
-|---------|-----------|
-| 0.4.x   | Yes       |
-| 0.3.x   | Security fixes only |
-| < 0.3   | No (never published under the `cleanframe-engine` name) |
+| Version | Maintenance |
+|---------|-------------|
+| 0.6.x | Current release line for bug fixes and security fixes |
+| 0.5.x, 0.4.x | Reports accepted. Use the current release for fixes. Backports are considered case by case. |
+| 0.3.x | Security fixes only |
+| < 0.3 | End of support |
+
+The current release line is the recommended target for production. Check this
+table when adopting a new minor version.
 
 ## Reporting a vulnerability
 

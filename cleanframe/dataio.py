@@ -17,6 +17,7 @@ Cross-platform defaults:
 from __future__ import annotations
 
 import csv as _csv
+import json
 import os
 import re as _re
 import warnings
@@ -44,7 +45,8 @@ _CSV_WRITE_ENCODING = "utf-8"
 _EXCEL_SUFFIXES = (".xlsx", ".xls", ".xlsm")
 #: Read as delimited text. Anything else is refused rather than parsed as CSV.
 _CSV_SUFFIXES = (".csv", ".txt", ".tsv", ".dat", "")
-_TYPED_SUFFIXES = (".parquet", ".json")
+_JSON_SUFFIXES = (".json", ".jsonl", ".ndjson")
+_TYPED_SUFFIXES = (".parquet", *_JSON_SUFFIXES)
 
 
 def _detail(exc: BaseException) -> str:
@@ -631,6 +633,55 @@ def inference_losses(path: str | Path, df: pd.DataFrame, *, limit: int = 200, **
     return compare_for_losses(df, raw)
 
 
+def _read_json_table(path: Path, options: dict) -> pd.DataFrame:
+    """Keep JSON string, numeric, boolean and null tokens distinct at ingestion."""
+    options = dict(options)
+    encoding = options.pop("encoding", "utf-8-sig")
+    lines = options.pop("lines", True if path.suffix.lower() != ".json" else None)
+    if options:
+        # Honour explicitly requested pandas orientations, dtypes or parser options.
+        options.setdefault("convert_dates", False)
+        if options.get("orient") != "table":
+            options.setdefault("dtype", False)
+        try:
+            return pd.read_json(path, encoding=encoding, lines=bool(lines), **options)
+        except ValueError as exc:
+            if lines is not None or "trailing data" not in str(exc).lower():
+                raise
+            return pd.read_json(path, encoding=encoding, lines=True, **options)
+
+    with path.open(encoding=encoding) as handle:
+        if not lines:
+            try:
+                payload = json.load(handle)
+            except json.JSONDecodeError as exc:
+                if lines is False or exc.msg != "Extra data":
+                    raise
+                lines = True
+                handle.seek(0)
+        if lines:
+            payload = [json.loads(line) for line in handle if line.strip()]
+    if isinstance(payload, dict) and payload and all(
+        not isinstance(v, (dict, list)) for v in payload.values()
+    ):
+        payload = [payload]
+    # Building directly with inferred dtypes can round a 64-bit integer to float
+    # before we see it when another row is null. Infer only homogeneous columns.
+    frame = pd.DataFrame(payload, dtype=object)
+    for name in frame.columns:
+        col = frame[name]
+        kind = pd.api.types.infer_dtype(col, skipna=True)
+        if kind == "integer" and col.hasnans:
+            values = col.dropna()
+            if -(2**63) <= values.min() and values.max() < 2**63:
+                frame[name] = col.astype("Int64")
+            elif values.min() >= 0 and values.max() < 2**64:
+                frame[name] = col.astype("UInt64")
+        elif kind in ("integer", "floating", "boolean"):
+            frame[name] = col.infer_objects()
+    return frame
+
+
 def read_frame(
     path: str | Path,
     *,
@@ -710,7 +761,7 @@ def _read_frame(
     if not is_excel and suffix not in _CSV_SUFFIXES and suffix not in _TYPED_SUFFIXES:
         raise CleanFrameError(
             f"Unsupported input format {suffix!r} for {path.name}. CleanFrame reads "
-            ".csv/.txt/.tsv/.dat, .xlsx/.xlsm/.xls, .parquet and .json. Convert the file, "
+            ".csv/.txt/.tsv/.dat, .xlsx/.xlsm/.xls, .parquet, .json and .jsonl/.ndjson. Convert the file, "
             "or rename it to the extension matching its contents."
         )
     try:
@@ -780,16 +831,8 @@ def _read_frame(
         if suffix == ".parquet":
             df = pd.read_parquet(path, columns=list(columns) if columns else None, **kwargs)
             return _apply_row_slice(df, nrows, skiprows)
-        if suffix == ".json":
-            kwargs.setdefault("encoding", "utf-8")
-            try:
-                df = pd.read_json(path, **kwargs)
-            except ValueError as exc:
-                # One JSON object per line (JSON Lines) is not one JSON document; pandas
-                # says "Trailing data". Read it as what it is.
-                if "lines" in kwargs or "trailing data" not in str(exc).lower():
-                    raise
-                df = pd.read_json(path, lines=True, **kwargs)
+        if suffix in _JSON_SUFFIXES:
+            df = _read_json_table(path, kwargs)
             if columns is not None:
                 missing = [c for c in columns if c not in df.columns]
                 if missing:
@@ -883,9 +926,11 @@ def _write_dispatch(
     if suffix == ".parquet":
         df.to_parquet(target, index=False, **kwargs)
         return
-    if suffix == ".json":
+    if suffix in _JSON_SUFFIXES:
         kwargs.setdefault("force_ascii", False)
-        df.to_json(target, orient="records", indent=2, **kwargs)
+        kwargs.setdefault("lines", suffix != ".json")
+        kwargs.setdefault("indent", None if kwargs["lines"] else 2)
+        df.to_json(target, orient="records", **kwargs)
         return
     if suffix in (".xlsx", ".xlsm"):
         out = sanitize_dataframe_for_spreadsheet(df) if sanitize_csv else df

@@ -656,6 +656,9 @@ def _emit_validations(rules: list[ValidationRule], unsupported: list[str]) -> li
             lines.append(f"            raise ValueError({f'validation failed: {label}'!r})")
         elif rule.on_fail == "null":
             null_targets.append((idx, rule.column))
+        if rule.require_column:
+            lines.append("    else:")
+            lines.append(f"        raise ValueError({f'required column {rule.column!r} is missing'!r})")
         # warn -> reported only; nothing to enforce here
         idx += 1
     # Null-blank against the snapshot (masks were all computed pre-null), then drop once.
@@ -693,12 +696,17 @@ def generate_code(
     lines.append("    df.columns = [str(c) for c in df.columns]  # labels are keyed as strings")
 
     for col_recipe in recipe.columns:
-        if not col_recipe.ops and not col_recipe.rename_to:
+        if not col_recipe.ops and not col_recipe.rename_to and not col_recipe.currency:
             continue
         lines.append("")
         lines.append(f"    # --- {_comment(col_recipe.source)} ---")
-        if col_recipe.ops:
+        if col_recipe.ops or col_recipe.currency:
             lines.append(f"    if {col_recipe.source!r} in df.columns:")
+            if col_recipe.currency:
+                lines.append(
+                    f"        df[{col_recipe.source!r}].map(lambda v: check_currency_text("
+                    f"v, {col_recipe.currency!r}, _CURRENCY_SYMBOLS, _CURRENCY_WORDS, _KNOWN_CODES))"
+                )
             for op in col_recipe.ops:
                 lines.extend(
                     "    " + ln if ln.strip() else ln

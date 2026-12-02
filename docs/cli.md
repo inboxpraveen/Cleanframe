@@ -175,7 +175,9 @@ cleanframe suggest new.csv --recipe customer.recipe.yaml --update -o patched.rec
 
 Also takes the selection flags.
 
-Without `--update`, finding drift exits `3`; the recipe is left alone.
+Finding drift exits `3`. With `--update`, the command writes a draft and exits
+`0` when it resolves every blocking finding. A partial draft exits `3` and
+lists the remaining column names and finding kinds in `--json` as `unresolved_drift`.
 
 ## `infer-schema`
 
@@ -226,6 +228,8 @@ A multi-sheet `.xlsx`/`.xlsm`/`.xls` with no `--sheet` is cleaned tab by tab int
 
 In workbook mode `--out-dir` writes the recipe and one rewritten `.xlsx`; there is no per-sheet code or report. Pass `--sheet` to treat one tab as a single sheet instead.
 
+Every name in a workbook recipe's `sheets` mapping is required on replay. A missing or renamed tab raises `missing_sheet` (exit 3) and lists the incoming sheet names. Restore the tab or review and edit its key in the workbook recipe. For a change inside a tab, inspect that tab's recipe and the reported column. Extra tabs pass through. Use `--force` to keep the available tabs and record the drift. Strict mode still stops.
+
 ## Streaming mode
 
 `apply --chunksize N` streams the CSV out of core. `--report`, the selection flags (`--sheet`, `--columns`, `--nrows`, `--skiprows`) and the read flags (`--sep`, `--encoding`, `--text`) are refused: the recipe's `read:` section governs how the file is read and sliced.
@@ -257,6 +261,8 @@ drift stop adds the findings (`kind`, `severity`, `column`, `message`). Fields d
 `clean --decide`). A usage error (exit `2`) still prints one object, with `"command": null`,
 `"status": "usage_error"`, the argparse message in `error.message`, and no `input` key.
 
+Successful workbook `clean` and `apply` summaries include `sheet_summaries`, keyed by tab name. Each entry gives its `status` (`processed` or `untouched`), `rows_in`, `rows_out`, `rows_dropped`, `rows_quarantined`, `changed_cells`, and `drift`. The top-level counts sum all present tabs, including rows carried through untouched. Dropped rows include those quarantined. The existing `sheets` list names only processed tabs. During replay, top-level drift findings identify their `sheet`, including a required tab that disappeared. `drift` is null when the check was skipped.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -269,4 +275,4 @@ drift stop adds the findings (`kind`, `severity`, `column`, `message`). Fields d
 | `70` | Internal error (a bug — re-run with `--debug` for a traceback) |
 | `130` | Interrupted |
 
-`suggest` exits `3` when it finds drift and was not given `--update`.
+`suggest` exits `3` for detected drift, including unresolved findings after `--update`.

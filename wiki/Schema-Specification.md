@@ -40,7 +40,7 @@ columns:
 | Field | Meaning |
 |-------|---------|
 | `dtype` | Logical type (see below); defaults to `string` |
-| `required` | Synthesise `not_null` validation |
+| `required` | Require the column to exist and synthesise a `not_null` check on its values |
 | `unique` | Synthesise `unique` validation |
 | `min` / `max` | Numeric bounds → comparison checks |
 | `allowed_values` | Category membership check |
@@ -106,9 +106,9 @@ and date formats.
 
 ## How schemas affect planning
 
-1. **schema_mapping** detector proposes renames from messy → canonical names
-2. Planner synthesises validations from constraints / semantic types
-3. Confidence still gates inclusion by `mode`
+1. Exact target names take priority, followed by declared aliases. The detector uses fuzzy matching for the remaining fields, with the mode's confidence threshold.
+2. Rules, model, and custom planners retain the target schema's mappings and validations in the saved recipe. A model may add checks. The schema's constraints still apply when the model omits a check or proposes a weaker failure policy.
+3. An absent required column raises in every mode. A missing value in a present required column follows the rule's failure policy, normally quarantine in review mode and an error in strict mode.
 
 `allowed_values` becomes a membership rule in the recipe (`check: in` with a
 sibling `values:` list) — see

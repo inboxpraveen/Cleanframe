@@ -287,10 +287,22 @@ def test_apply_recipe_stops_on_drift_with_structured_findings(work, drifted_csv)
 
 
 def test_apply_recipe_on_drift_warn_continues_and_reports(work, drifted_csv):
-    res = _ok(at.apply_recipe(str(drifted_csv), str(work["recipe"]), on_drift="warn"))
+    optional = work["dir"] / "changed_phone.csv"
+    text = work["csv"].read_text(encoding="utf-8").replace("Phone", "Contact Phone", 1)
+    optional.write_text(text, encoding="utf-8")
+    res = _ok(at.apply_recipe(str(optional), str(work["recipe"]), on_drift="warn"))
     assert res["drift"]["has_drift"] is True
     assert any("drift" in w.lower() for w in res["warnings"])
+    assert any("skipped recipe column 'Phone'" in w for w in res["warnings"])
     _err(at.apply_recipe(str(drifted_csv), str(work["recipe"]), on_drift="maybe"), "CleanFrameError")
+
+
+def test_apply_recipe_on_drift_warn_still_requires_amount(work, drifted_csv):
+    out = work["dir"] / "clean.csv"
+    res = _err(at.apply_recipe(str(drifted_csv), str(work["recipe"]), on_drift="warn", out=str(out)),
+               "ValidationFailure")
+    assert res["failures"][0]["column"] == "amount_inr"
+    assert "missing" in res["error"] and not out.exists()
 
 
 def test_apply_recipe_strict_validation_failure_is_structured(work):

@@ -71,6 +71,7 @@ def _drift_json(report) -> dict | None:
                 "severity": f.severity.value,
                 "column": f.column,
                 "message": f.message,
+                **({"sheet": f.sheet} if f.sheet is not None else {}),
             }
             for f in report.findings
         ],
@@ -473,10 +474,12 @@ def _cmd_clean_workbook(args: argparse.Namespace) -> int:
     _guard_recipe_overwrite(recipe_out, result.recipe.to_yaml(), args)
     result.save_recipe(recipe_out)
     _emit(f"✓ Workbook recipe → {recipe_out}  ({len(result.sheets)} sheet(s) cleaned)")
-    _note(outputs={"recipe": str(recipe_out)}, sheets=sorted(result.sheets))
+    outputs = {"recipe": str(recipe_out)}
     if args.out:
         result.save_data(args.out, overwrite=bool(args.overwrite))
+        outputs["data"] = str(args.out)
         _emit(f"✓ Cleaned workbook → {args.out}")
+    _note_workbook(result, outputs)
     _emit("")
     _emit(result.summary())
     if not args.out:
@@ -606,20 +609,45 @@ def _cmd_apply_workbook(args: argparse.Namespace, recipe) -> int:
         },
     )
     on_drift = "ignore" if args.force else "error"
-    try:
-        result = apply_workbook(
-            args.file, recipe, mode=args.mode,
-            check_drift=not args.no_drift_check, on_drift=on_drift,
-        )
-    except DriftError as exc:
-        return _drift_stop(args, exc, "apply")
+    result = apply_workbook(
+        args.file, recipe, mode=args.mode,
+        check_drift=not args.no_drift_check, on_drift=on_drift,
+    )
+    if result.drift is not None and result.drift.has_drift:
+        _emit(result.drift.render())
     out = Path(args.out) if args.out else _default_out(args.file, ".clean.xlsx")
     result.save_data(out, overwrite=bool(args.overwrite))
     _emit(f"✓ Cleaned workbook → {out}")
-    _note(outputs={"data": str(out)}, sheets=sorted(result.sheets))
+    _note_workbook(result, {"data": str(out)})
     _emit("")
     _emit(result.summary())
     return EXIT_OK
+
+
+def _note_workbook(result, outputs: dict[str, str]) -> None:
+    totals = dict.fromkeys(("changed_cells", "rows_in", "rows_out", "rows_dropped", "rows_quarantined"), 0)
+    sheets = {}
+    for name in result.sheet_order:
+        cleaned = result.sheets.get(name)
+        if cleaned is None:
+            rows = len(result.untouched[name])
+            counts = {**dict.fromkeys(totals, 0), "rows_in": rows, "rows_out": rows}
+        else:
+            counts = {
+                "changed_cells": cleaned.diff.changed_cells,
+                "rows_in": cleaned.diff.n_rows_before,
+                "rows_out": cleaned.diff.n_rows_after,
+                "rows_dropped": len(cleaned.diff.dropped_rows),
+                "rows_quarantined": len(cleaned.quarantine),
+            }
+        for key, value in counts.items():
+            totals[key] += value
+        sheets[name] = {
+            "status": "processed" if cleaned is not None else "untouched",
+            **counts, "drift": _drift_json(cleaned.drift) if cleaned is not None else None,
+        }
+    _note(outputs=outputs, sheets=sorted(result.sheets), sheet_summaries=sheets,
+          drift=_drift_json(result.drift), **totals)
 
 
 def _cmd_apply_stream(args: argparse.Namespace, recipe) -> int:
@@ -740,11 +768,18 @@ def _cmd_suggest(args: argparse.Namespace) -> int:
         # Default: write a sibling patched file — never clobber the recipe silently.
         write_to = src.with_name(src.stem + ".patched.yaml")
     patched.save(write_to)
-    _emit(f"\n✓ Patched recipe written to {write_to}")
+    _emit(f"\nRecipe draft written to {write_to}")
     changes = patched.meta.get("patched_for_drift")
     if isinstance(changes, list) and changes:
         for change in changes:
             _emit(f"  • {change}")
+    unresolved = patched.meta.get("unresolved_drift")
+    if unresolved:
+        _note(status="drift", unresolved_drift=unresolved)
+        for finding in unresolved:
+            _emit(f"  • Still unresolved: {finding['kind']} on {finding['column']!r}")
+        _emit("Review the remaining changes or re-plan before replay.")
+        return EXIT_DRIFT
     return EXIT_OK
 
 

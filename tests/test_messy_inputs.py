@@ -110,12 +110,15 @@ def test_recipes_without_the_learned_shapes_keep_the_old_behaviour(tmp_path):
     assert detect_drift(cf.read_frame(src), recipe).by_kind("format_drift")
 
 
-def test_suggest_update_relearns_the_shapes(tmp_path):
+def test_suggest_update_keeps_unresolved_date_shapes_visible(tmp_path):
     result = cf.clean(_dates_file(tmp_path / "a.csv", GOOD), mode="auto")
     nxt = _dates_file(tmp_path / "b.csv", GOOD + ["2024.06.30", "TBD"])
     patched, report = cf.suggest_update(nxt, result.recipe)
     assert report.has_drift
-    assert not detect_drift(cf.read_frame(nxt), patched).has_drift
+    remaining = detect_drift(cf.read_frame(nxt), patched)
+    assert remaining.by_kind("format_drift")[0].evidence["examples"] == ["TBD"]
+    with pytest.raises(cf.DriftError):
+        cf.apply_recipe(nxt, patched)
 
 
 # --------------------------------------------------------------------- Excel's sep= line

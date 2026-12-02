@@ -11,6 +11,7 @@ from __future__ import annotations
 import difflib
 import logging
 import warnings
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -22,14 +23,14 @@ from .drift import DriftReport, detect_drift, learn_unparsed_dates
 from .errors import CleanFrameError, CleanFrameWarning, DriftError
 from .executor import execute
 from .issues import Issues
-from .planner import Planner, RulesPlanner
+from .planner import Planner, RulesPlanner, plan_recipe
 from .profile import profile_dataframe
 from .quality import quality_score
-from .recipe import Recipe
+from .recipe import ColumnRecipe, Recipe
 from .result import CleanResult, Report, build_profile_report_object
 from .schema import Schema
 from .schema import infer_schema as _infer_schema
-from .types import Mode
+from .types import Mode, Severity
 
 
 # ---------------------------------------------------------------------------
@@ -88,9 +89,9 @@ def _read_input(
         header_row=header_row, text=text, **fmt_kwargs,
     )
     if correct_format and not text and isinstance(data, (str, Path)):
-        from .dataio import inference_losses
+        from .dataio import _TYPED_SUFFIXES, inference_losses
 
-        if Path(data).is_file() and Path(data).suffix.lower() not in (".parquet", ".json"):
+        if Path(data).is_file() and Path(data).suffix.lower() not in _TYPED_SUFFIXES:
             losses = inference_losses(
                 data, df, sheet=sheet, columns=columns, skiprows=skiprows,
                 header_row=header_row, **fmt_kwargs,
@@ -421,7 +422,10 @@ def clean(
     the_planner = _resolve_planner(
         planner, llm, llm_exposure, max_tokens_budget, llm_fallback=llm_fallback
     )
-    recipe = the_planner.plan(df, profile, issues, schema=schema_obj, mode=mode, options=options)
+    recipe = plan_recipe(
+        df, profile=profile, issues=issues, schema=schema_obj, mode=mode, options=options,
+        planner=the_planner,
+    )
     # Dates the recipe already cannot parse are part of what it learned, not drift.
     learn_unparsed_dates(df, recipe)
     if decision_log is not None:
@@ -604,8 +608,39 @@ def suggest_update(
     effective = {**(original.read or {}), **call}
     if isinstance(data, pd.DataFrame):
         effective = {k: v for k, v in effective.items() if k == "columns"}
-    df, source = _as_frame(data, source, **effective)
+    missing_projection: list[str] = []
+    try:
+        df, source = _as_frame(data, source, **effective)
+    except CleanFrameError:
+        selected = effective.get("columns")
+        if columns is not None or not selected or not isinstance(original.source_fingerprint, dict):
+            raise
+        if not original.source_fingerprint.get("column_names"):
+            raise
+        # The fingerprint records only selected columns. An apparent replacement
+        # in the full file might always have existed outside the projection.
+        # Inspect headers and retain only surviving selections until a caller
+        # explicitly identifies the replacement columns.
+        probe = {**effective, "columns": None}
+        if isinstance(data, pd.DataFrame):
+            header, source = _as_frame(data.iloc[:0], source, **probe)
+        else:
+            header, source = _as_frame(data, source, **{**probe, "nrows": 0})
+        missing_projection = [c for c in selected if c not in header.columns]
+        if not missing_projection:
+            raise
+        surviving = [c for c in selected if c in header.columns]
+        if surviving:
+            df, source = _as_frame(data, source, **{**effective, "columns": surviving})
+        else:
+            df = header.iloc[:, :0]
     report_ = detect_drift(df, original, source=source)
+    for finding in report_.by_kind("missing_column"):
+        if finding.column in missing_projection:
+            finding.suggestion = (
+                "Restore this projected header or specify the complete replacement projection "
+                "with columns= (CLI --columns) when running suggest again."
+            )
     patched = _patch_recipe_for_drift(original, report_, df)
     if out is not None:
         patched.save(out)
@@ -615,24 +650,44 @@ def suggest_update(
 def _patch_recipe_for_drift(recipe: Recipe, report: DriftReport, df: pd.DataFrame) -> Recipe:
     from ._util import sample_non_null
     from .detectors.dates import _infer_formats
+    from .drift import UNPARSED_DATES_KEY
     from .fingerprint import fingerprint_dataframe
     from .ops import parse_dates_to_datetime
 
-    patched = Recipe.from_dict(recipe.to_dict())  # deep copy
-    patched.source_fingerprint = recipe.source_fingerprint
+    patched = deepcopy(recipe)
     changes: list[str] = []
 
-    # 1) renamed columns -> repoint the recipe column's source
+    # Keep the output schema stable, including references in validations and frame ops.
+    replacements: dict[str, str] = {}
     for finding in report.by_kind("renamed_column"):
         new_col = finding.column
         if new_col is None:
             continue
-        matched = finding.evidence.get("match")
-        for col in patched.columns:
-            if col.output_name == matched or col.source == matched or col.rename_to == matched:
-                changes.append(f"repointed {col.source!r} → {new_col!r}")
-                col.source = new_col
-                break
+        old_col = finding.evidence["source"]
+        col = patched.column(old_col)
+        if col is None:
+            col = ColumnRecipe(source=old_col)
+            patched.columns.append(col)
+        output = col.output_name
+        for op in col.ops:
+            if op.name == "extract_currency" and not op.params.get("to"):
+                op.params["to"] = f"{old_col}_currency"
+        col.source = new_col
+        col.rename_to = output if output != new_col else None
+        replacements[old_col] = new_col
+        changes.append(f"repointed {old_col!r} → {new_col!r}")
+
+    # Carry the old expectations across the header change. Learning them from
+    # the new batch here would also approve unrelated drift.
+    fp = patched.source_fingerprint
+    if replacements and fp:
+        if patched.read and "columns" in patched.read:
+            patched.read["columns"] = [replacements.get(c, c) for c in patched.read["columns"]]
+        fp["column_names"] = [replacements.get(c, c) for c in fp["column_names"]]
+        for field in ("dtypes", UNPARSED_DATES_KEY):
+            if field in fp:
+                fp[field] = {replacements.get(c, c): v for c, v in fp[field].items()}
+        report = detect_drift(df, patched)
 
     # 2) new date formats -> extend the parse_date op
     for finding in report.by_kind("format_drift"):
@@ -668,9 +723,15 @@ def _patch_recipe_for_drift(recipe: Recipe, report: DriftReport, df: pd.DataFram
                     f"in {src!r} (e.g. {unmatched[0]!r}); add one by hand"
                 )
 
-    if df is not None:
-        patched.source_fingerprint = fingerprint_dataframe(df)
-        learn_unparsed_dates(df, patched)
+    remaining = detect_drift(df, patched)
+    if remaining.has_drift:
+        patched.meta["unresolved_drift"] = [
+            {"kind": f.kind, "column": f.column}
+            for f in remaining.findings if f.severity.rank >= Severity.WARNING.rank
+        ]
+    else:
+        patched.meta.pop("unresolved_drift", None)
+        patched.source_fingerprint = {**(fp or {}), **fingerprint_dataframe(df)}
     patched.stamp_meta(patched_for_drift=changes or "no automatic patch applied")
     return patched
 
