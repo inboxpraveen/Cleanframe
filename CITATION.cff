@@ -9,8 +9,8 @@ authors:
 repository-code: "https://github.com/inboxpraveen/Cleanframe"
 url: "https://github.com/inboxpraveen/Cleanframe"
 license: Apache-2.0
-version: 0.6.0
-date-released: "2026-10-26"
+version: 0.6.1
+date-released: "2026-12-03"
 keywords:
   - data-cleaning
   - data-quality

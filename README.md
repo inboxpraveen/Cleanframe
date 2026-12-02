@@ -44,6 +44,14 @@ You clean it by hand. Next month, it arrives broken in a new way, and you clean 
 AI suggests.  Pandas executes.  Rules validate.  You approve.  Everything is reproducible.
 ```
 
+## What's new in 0.6.1
+
+Saved recipes now catch currency changes and missing required columns. Workbook
+replay checks for missing sheets, and CI can gate on the total number of quarantined
+rows. JSON preserves identifiers such as `"000123"`. Streaming and whole-file
+replay apply the same number-format drift checks. Before rolling out new recipes,
+review the [0.6.1 upgrade notes](https://github.com/inboxpraveen/Cleanframe/blob/v0.6.1/CHANGELOG.md#061-2026-12-03).
+
 ## Documentation
 
 | | |
@@ -226,7 +234,7 @@ Fail a pull request when a data file drifts from its committed recipe:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: inboxpraveen/Cleanframe/action@v0.6.0
+- uses: inboxpraveen/Cleanframe/action@v0.6.1
   with:
     files: data/incoming/*.csv
     recipe: recipes/customer.recipe.yaml

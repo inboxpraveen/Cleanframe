@@ -7,14 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] (2026-12-03)
+
 ### Fixed
 
 - Single-currency recipes check currency identity before converting amounts.
   Mixed-currency planning retains the currency for each row.
 - Saving a recipe preserves the order of frame operations and repeated deduplication
   steps. `dedup: false` disables the top-level deduplication step.
-- Explicit schema aliases, required fields and user-declared constraints are
-  enforced during planning and replay, including for model-authored plans.
+- Planning honors declared aliases and schema checks. A missing required column
+  stops replay even when the caller allows schema drift.
 - Drift recovery matches replacement headers to missing sources and keeps
   unresolved changes visible in the draft. `suggest --update` exits `3` when
   a draft still needs attention.
@@ -22,8 +24,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Explicitly formatted timestamps retain the local calendar date across UTC offsets.
 - Missing workbook tabs stop default replay. Workbook CLI summaries include
   per-sheet and total counts, and the Action verifies the quarantine gate.
-- JSON and JSON Lines preserve string identifiers and other scalar types at
-  ingestion. The installed-package quickstart runs against the release wheel in CI.
+- JSON and JSON Lines preserve quoted identifiers, date-looking strings, and large
+  integers alongside nulls. Both `.jsonl` and `.ndjson` support reading and writing.
+- The quickstart now runs against the installed wheel in CI. Shared fixtures
+  check output, quarantine counts and drift decisions across replay interfaces.
+
+### Upgrade notes
+
+- Upgrade workers and Action pins before saving new recipes that use `currency`
+  or `require_column`. For an older recipe, declare the known currency explicitly
+  when its unit is ambiguous. To make a missing column an error, re-plan from
+  the required schema field or add `require_column: true` to its validation.
+- In automation, treat exit `3` from `suggest --update` as a request for review.
+  The command writes the draft and records the outstanding items in `meta.unresolved_drift`.
+- With `fail-on-quarantine: true`, the Action returns `4` for quarantined rows
+  and `1` if the installed CLI supplies no usable count.
+- Use an explicit text output format for streamed dates. For native datetime
+  output, use whole-file replay. Test existing JSON recipes on a representative
+  batch because preserved string types can trigger an older fingerprint.
 
 ## [0.6.0] — 2026-10-26
 
@@ -640,7 +658,8 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
   deterministic executor, validation/quarantine, cell-level diff, schema drift, HTML reports,
   codegen, and CLI.
 
-[Unreleased]: https://github.com/inboxpraveen/Cleanframe/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/inboxpraveen/Cleanframe/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.6.1
 [0.6.0]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.6.0
 [0.5.1]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.5.1
 [0.5.0]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.5.0
