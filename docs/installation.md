@@ -12,7 +12,7 @@ pip install cleanframe-engine
 ```
 
 The distribution name on PyPI is `cleanframe-engine`; the import package is
-`cleanframe` (`import cleanframe as cf`), and the CLI is `cleanframe` — or
+`cleanframe` (`import cleanframe as cf`), and the CLI is `cleanframe` or
 `python -m cleanframe`, an equivalent alias for every invocation.
 
 Package page: [https://pypi.org/project/cleanframe-engine/](https://pypi.org/project/cleanframe-engine/)
@@ -20,7 +20,7 @@ Package page: [https://pypi.org/project/cleanframe-engine/](https://pypi.org/pro
 Pin a version in a requirements file the usual way:
 
 ```
-cleanframe-engine==0.6.1
+cleanframe-engine==0.7.0
 ```
 
 Check what you got:
@@ -104,7 +104,7 @@ CleanFrame is tested on **Windows, macOS, and Linux**:
 
 - All paths use `pathlib` (forward or backslash both work on Windows).
 - Text artifacts (recipes, schemas, reports, codegen) are written as **UTF-8 with LF**
-  newlines on every OS — no Windows CRLF drift in git.
+  newlines on every OS to keep line endings consistent in git.
 - CSV/TSV reads accept a UTF-8 **BOM** (common from Excel on Windows).
 - Parent directories are created automatically when saving outputs.
 - The CLI forces UTF-8 stdout/stderr so `₹` / diff glyphs render on Windows consoles.
@@ -127,14 +127,14 @@ Set `PYTHONUTF8=1` if a legacy Windows console still mis-decodes Unicode outside
 | `XAI_API_KEY` | xAI |
 | `PERPLEXITY_API_KEY` | Perplexity |
 | `COHERE_API_KEY` | Cohere |
-| `OLLAMA_API_KEY`, `LMSTUDIO_API_KEY` | Optional — local servers need no key |
+| `OLLAMA_API_KEY`, `LMSTUDIO_API_KEY` | Optional. Local servers need no key |
 | `OPENAI_BASE_URL` | Override base URL for `openai` / `openai-compatible` / Azure only |
 | `CLEANFRAME_DEBUG` | `1` prints a traceback on an internal error (same as `--debug`) |
 | `NO_COLOR` | Disable ANSI colours in diff rendering |
 
 Each provider reads **only its own** variable: a key set for one vendor is never sent
 to another. In particular `OPENAI_API_KEY` is not a fallback for Groq, OpenRouter,
-Together, DeepSeek, Gemini or Ollama — an unset key raises an `LLMError` naming the
+Together, DeepSeek, Gemini or Ollama. An unset key raises an `LLMError` naming the
 variable that provider needs.
 
 CleanFrame never stores or logs API keys.

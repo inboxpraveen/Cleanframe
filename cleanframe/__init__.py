@@ -42,6 +42,7 @@ from .errors import (
     ValidationFailure,
 )
 from .executor import ExecutionResult, execute
+from .gates import QualityGate, QualityGateFailure
 
 # -- issues / detectors (the plugin surface) -------------------------------
 from .issues import Issue, Issues, Proposal
@@ -144,6 +145,8 @@ __all__ = [
     "DriftFinding",
     "quality_score",
     "QualityScore",
+    "QualityGate",
+    "QualityGateFailure",
     # results / io / codegen
     "CleanResult",
     "Report",

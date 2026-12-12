@@ -28,7 +28,8 @@ import warnings
 from pathlib import Path
 
 from ._version import __version__
-from .errors import CleanFrameError, CleanFrameWarning, DriftError, ValidationFailure
+from .errors import CleanFrameError, CleanFrameWarning, DriftError, OutputError, ValidationFailure
+from .gates import QualityGate, QualityGateFailure
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -269,10 +270,21 @@ def _reserve_outputs(args: argparse.Namespace, *attrs: str) -> None:
     """Validate output paths up front so a bad one fails before any work is done."""
     from ._util import check_output_target
 
+    claimed = {}
+    for name in ("recipe", "schema"):
+        if name not in attrs and getattr(args, name, None):
+            claimed[Path(getattr(args, name)).resolve()] = name
     for attr in attrs:
         target = getattr(args, attr, None)
         if target:
-            check_output_target(target, args.file, overwrite=getattr(args, "overwrite", False))
+            path = check_output_target(
+                target, args.file, overwrite=getattr(args, "overwrite", False)
+            ).resolve()
+            if path in claimed:
+                raise OutputError(
+                    f"--{attr} and --{claimed[path]} must use different paths. Both refer to {path}."
+                )
+            claimed[path] = attr
 
 
 def _guard_recipe_overwrite(path: Path, new_yaml: str | None, args: argparse.Namespace) -> None:
@@ -457,7 +469,7 @@ def _cmd_clean_workbook(args: argparse.Namespace) -> int:
             "encoding": "--encoding", "header_row": "--header-row",
         },
     )
-    _reserve_outputs(args, "recipe")
+    _reserve_outputs(args, "recipe", "out")
     selection = _selection_kwargs(args)
     result = clean_workbook(
         args.file,
@@ -500,6 +512,7 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         )
     if args.out_dir:
         _out_dir_targets(args, workbook=workbook)
+    args.recipe = args.recipe or str(_default_out(args.file, ".recipe.yaml"))
     if workbook:
         return _cmd_clean_workbook(args)
 
@@ -522,24 +535,24 @@ def _cmd_clean(args: argparse.Namespace) -> int:
     _guard_recipe_overwrite(recipe_out, result.recipe.to_yaml(), args)
     result.recipe.save(recipe_out)
     _emit(f"✓ Recipe   → {recipe_out}")
-    _note(
-        outputs={"recipe": str(recipe_out)},
-        rows_out=int(len(result.dataframe)),
-        rows_quarantined=int(len(result.quarantine)),
-        diff=result.diff.summary(),
-    )
+    outputs = {"recipe": str(recipe_out)}
+    _note(outputs=outputs, diff=result.diff.summary(), **result.replay_counts())
 
     if args.out:
         write_frame(result.dataframe, args.out, source=args.file, overwrite=args.overwrite)
+        outputs["data"] = args.out
         _emit(f"✓ Cleaned  → {args.out}  ({len(result.dataframe)} rows)")
     if args.code:
         result.code.save(args.code)
+        outputs["code"] = args.code
         _emit(f"✓ Code     → {args.code}")
     if args.report:
         result.report(args.report)
+        outputs["report"] = args.report
         _emit(f"✓ Report   → {args.report}")
     if result.has_quarantine and args.quarantine:
         write_frame(result.quarantine, args.quarantine, source=args.file, overwrite=args.overwrite)
+        outputs["quarantine"] = args.quarantine
         _emit(f"✓ Quarantine → {args.quarantine}  ({len(result.quarantine)} rows)")
     if result.decisions is not None:
         _print_decisions(result.decisions)
@@ -611,14 +624,16 @@ def _cmd_apply_workbook(args: argparse.Namespace, recipe) -> int:
     on_drift = "ignore" if args.force else "error"
     result = apply_workbook(
         args.file, recipe, mode=args.mode,
-        check_drift=not args.no_drift_check, on_drift=on_drift,
+        check_drift=not args.no_drift_check, on_drift=on_drift, gate=args.gate,
     )
     if result.drift is not None and result.drift.has_drift:
         _emit(result.drift.render())
-    out = Path(args.out) if args.out else _default_out(args.file, ".clean.xlsx")
-    result.save_data(out, overwrite=bool(args.overwrite))
-    _emit(f"✓ Cleaned workbook → {out}")
-    _note_workbook(result, {"data": str(out)})
+    outputs = {}
+    if not args.dry_run:
+        result.save_data(args.out, overwrite=bool(args.overwrite))
+        _emit(f"✓ Cleaned workbook → {args.out}")
+        outputs["data"] = args.out
+    _note_workbook(result, outputs)
     _emit("")
     _emit(result.summary())
     return EXIT_OK
@@ -633,15 +648,9 @@ def _note_workbook(result, outputs: dict[str, str]) -> None:
             rows = len(result.untouched[name])
             counts = {**dict.fromkeys(totals, 0), "rows_in": rows, "rows_out": rows}
         else:
-            counts = {
-                "changed_cells": cleaned.diff.changed_cells,
-                "rows_in": cleaned.diff.n_rows_before,
-                "rows_out": cleaned.diff.n_rows_after,
-                "rows_dropped": len(cleaned.diff.dropped_rows),
-                "rows_quarantined": len(cleaned.quarantine),
-            }
-        for key, value in counts.items():
-            totals[key] += value
+            counts = cleaned.replay_counts()
+        for key in totals:
+            totals[key] += counts[key]
         sheets[name] = {
             "status": "processed" if cleaned is not None else "untouched",
             **counts, "drift": _drift_json(cleaned.drift) if cleaned is not None else None,
@@ -660,26 +669,24 @@ def _cmd_apply_stream(args: argparse.Namespace, recipe) -> int:
          "skiprows": "--skiprows", "sep": "--sep", "encoding": "--encoding", "text": "--text",
          "header_row": "--header-row"},
     )
-    _reserve_outputs(args, "out", "quarantine")
-    out = Path(args.out) if args.out else _default_out(args.file, ".clean.csv")
     try:
         summary = stream_apply(
-            recipe, args.file, out, chunksize=args.chunksize, mode=args.mode,
+            recipe, args.file, args.out, chunksize=args.chunksize, mode=args.mode, gate=args.gate,
             quarantine_path=args.quarantine, overwrite=args.overwrite,
             check_drift=not args.no_drift_check,
             on_drift="ignore" if args.force else "error",
         )
     except DriftError as exc:
         return _drift_stop(args, exc, "stream")
-    _emit(f"✓ Streamed → {out}")
+    outputs = {}
+    if summary.out_path is not None:
+        _emit(f"✓ Streamed → {summary.out_path}")
+        outputs["data"] = str(summary.out_path)
+    if summary.quarantine_path is not None:
+        outputs["quarantine"] = str(summary.quarantine_path)
     _note(
-        outputs={"data": str(out)},
-        rows_in=summary.rows_in,
-        rows_out=summary.rows_out,
-        rows_dropped=summary.rows_dropped,
-        rows_quarantined=summary.rows_quarantined,
-        changed_cells=summary.changed_cells,
-        chunks=summary.chunks,
+        outputs=outputs, drift=_drift_json(summary.drift), chunks=summary.chunks,
+        **summary.replay_counts(),
     )
     _emit(summary.render())
     return EXIT_OK
@@ -690,18 +697,33 @@ def _cmd_apply(args: argparse.Namespace) -> int:
     from .dataio import write_frame
     from .workbook import WorkbookRecipe, load_recipe
 
+    if args.dry_run:
+        _note(dry_run=True, outputs={})
+        _emit("Dry run. No files will be written.")
+    limits = {
+        key: getattr(args, key)
+        for key in ("min_rows_out", "max_quarantined", "max_quarantine_rate", "max_parse_losses")
+        if getattr(args, key) is not None
+    }
+    args.gate = QualityGate(**limits) if limits else None
+    if limits:
+        _note(quality_gate=limits)
     loaded = load_recipe(args.recipe)
+    if not args.dry_run:
+        suffix = ".clean.xlsx" if isinstance(loaded, WorkbookRecipe) else ".clean.csv"
+        args.out = args.out or str(_default_out(args.file, suffix))
+        _reserve_outputs(args, "out", "report", "quarantine")
     if isinstance(loaded, WorkbookRecipe):
         return _cmd_apply_workbook(args, loaded)
     if args.chunksize:
         return _cmd_apply_stream(args, loaded)
 
-    _reserve_outputs(args, "out", "report", "quarantine")
     try:
         result = apply_recipe(
             args.file,
             loaded,
             mode=args.mode,
+            gate=args.gate,
             check_drift=not args.no_drift_check,
             on_drift="ignore" if args.force else "error",
             **_selection_kwargs(args),
@@ -713,24 +735,31 @@ def _cmd_apply(args: argparse.Namespace) -> int:
     if result.drift is not None and result.drift.has_drift:
         _emit(result.drift.render())
         _emit("")
-    out = Path(args.out) if args.out else _default_out(args.file, ".clean.csv")
-    write_frame(result.dataframe, out, source=args.file, overwrite=args.overwrite)
-    _emit(f"✓ Cleaned → {out}  ({len(result.dataframe)} rows)")
+    outputs: dict[str, str] = {}
     _note(
-        outputs={"data": str(out)},
-        rows_out=int(len(result.dataframe)),
-        rows_quarantined=int(len(result.quarantine)),
+        outputs=outputs, **result.replay_counts(),
         diff=result.diff.summary(),
         drift=_drift_json(result.drift),
     )
+    if args.dry_run:
+        _emit(
+            f"{result.diff.n_rows_before} → {len(result.dataframe)} rows, "
+            f"{result.diff.changed_cells} cell(s) changed, {len(result.quarantine)} quarantined."
+        )
+        return EXIT_OK
+    write_frame(result.dataframe, args.out, source=args.file, overwrite=args.overwrite)
+    outputs["data"] = args.out
+    _emit(f"✓ Cleaned → {args.out}  ({len(result.dataframe)} rows)")
     if args.report:
         result.report(args.report)
+        outputs["report"] = args.report
         _emit(f"✓ Report  → {args.report}")
     if result.has_quarantine:
         if args.quarantine:
             write_frame(
                 result.quarantine, args.quarantine, source=args.file, overwrite=args.overwrite
             )
+            outputs["quarantine"] = args.quarantine
             _emit(f"✓ Quarantine → {args.quarantine}  ({len(result.quarantine)} rows)")
         else:
             _emit(
@@ -767,7 +796,11 @@ def _cmd_suggest(args: argparse.Namespace) -> int:
     else:
         # Default: write a sibling patched file — never clobber the recipe silently.
         write_to = src.with_name(src.stem + ".patched.yaml")
-    patched.save(write_to)
+    from ._util import check_output_target
+
+    if not args.in_place and write_to.resolve() == src.resolve():
+        raise OutputError("Use --in-place to replace the original recipe.")
+    patched.save(check_output_target(write_to, args.file))
     _emit(f"\nRecipe draft written to {write_to}")
     changes = patched.meta.get("patched_for_drift")
     if isinstance(changes, list) and changes:
@@ -960,6 +993,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--report", help="write an HTML diff report here")
     p.add_argument("--mode", default="review", choices=["review", "auto", "strict"], help=_MODE_HELP)
     p.add_argument("--no-drift-check", action="store_true", help="skip schema-drift check")
+    p.add_argument("--dry-run", action="store_true", help="replay and check the full batch without writing files")
+    p.add_argument("--min-rows-out", type=_nonneg_int, help="minimum cleaned rows required")
+    p.add_argument("--max-quarantined", type=_nonneg_int, help="maximum rows held in quarantine")
+    p.add_argument("--max-quarantine-rate", type=_probability, help="maximum fraction of input rows quarantined (0 to 1)")
+    p.add_argument("--max-parse-losses", type=_nonneg_int, help="maximum source cells lost to parse errors")
     p.add_argument(
         "--force",
         action="store_true",
@@ -1042,6 +1080,21 @@ def _dispatch(args: argparse.Namespace) -> int:
     try:
         _load_cli_plugins(args)
         return args.func(args)
+    except QualityGateFailure as exc:
+        _note(status="validation_failed", violations=exc.violations, outputs={},
+              drift=_drift_json(exc.drift))
+        if exc.sheet is None:
+            _note(**exc.counts)
+        else:
+            # Report processed sheets only on failure. The Action needs the
+            # totals even if the first breach was on a different sheet.
+            sheets = exc.sheet_counts or {exc.sheet: exc.counts}
+            _note(
+                failed_sheet=exc.sheet, sheet_summaries=sheets,
+                changed_cells=sum(s["changed_cells"] for s in sheets.values()),
+                rows_quarantined=sum(s["rows_quarantined"] for s in sheets.values()),
+            )
+        return _fail(exc, EXIT_VALIDATION)
     except ValidationFailure as exc:
         _note(status="validation_failed")
         return _fail(exc, EXIT_VALIDATION)
@@ -1074,6 +1127,8 @@ def main(argv: list[str] | None = None) -> int:
     _install_warning_format()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "dry_run", False) and (args.out or args.report or args.quarantine or args.overwrite):
+        parser.error("--dry-run cannot be combined with --out, --report, --quarantine or --overwrite")
     _RUN.clear()
     _JSON_MODE = bool(getattr(args, "json", False))
     if getattr(args, "verbose", False):

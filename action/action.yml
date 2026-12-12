@@ -1,6 +1,6 @@
 # CleanFrame Data CI - replay committed CleanFrame recipes against data files in CI.
 #
-# Usage (from this repository):   uses: inboxpraveen/Cleanframe/action@v0.6.1
+# Usage (from this repository):   uses: inboxpraveen/Cleanframe/action@v0.7.0
 # Docs: https://github.com/inboxpraveen/Cleanframe/blob/main/docs/github-action.md
 #
 # Security: every input reaches the scripts through an environment variable; no
@@ -27,7 +27,7 @@ inputs:
   out-dir:
     description: >-
       Write cleaned data here as <stem>.clean.csv (.clean.xlsx for Excel inputs).
-      Empty: check only - outputs go to a scratch directory under $RUNNER_TEMP.
+      Empty checks the batch without publishing cleaned data.
     required: false
     default: ""
   mode:
@@ -44,6 +44,22 @@ inputs:
     description: Fail a file whose rows were quarantined by a validation (reported as exit 4).
     required: false
     default: "false"
+  min-rows-out:
+    description: Minimum cleaned rows required per file or processed workbook sheet.
+    required: false
+    default: ""
+  max-quarantined:
+    description: Maximum rows held in quarantine per file or processed workbook sheet.
+    required: false
+    default: ""
+  max-quarantine-rate:
+    description: Maximum fraction of input rows held in quarantine, from 0 to 1.
+    required: false
+    default: ""
+  max-parse-losses:
+    description: Maximum cells lost to parse errors, even if subsequently filled.
+    required: false
+    default: ""
   cleanframe-version:
     description: >-
       CleanFrame to install: a version (0.5.0), a PEP 440 specifier (>=0.5,<0.6) or
@@ -130,6 +146,10 @@ runs:
         CF_MODE: ${{ inputs.mode }}
         CF_ON_DRIFT: ${{ inputs.on-drift }}
         CF_FAIL_ON_QUARANTINE: ${{ inputs.fail-on-quarantine }}
+        CF_MIN_ROWS_OUT: ${{ inputs.min-rows-out }}
+        CF_MAX_QUARANTINED: ${{ inputs.max-quarantined }}
+        CF_MAX_QUARANTINE_RATE: ${{ inputs.max-quarantine-rate }}
+        CF_MAX_PARSE_LOSSES: ${{ inputs.max-parse-losses }}
       run: |
         set -euo pipefail
         "$CF_PYTHON" "$GITHUB_ACTION_PATH/summary.py" run

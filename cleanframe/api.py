@@ -22,6 +22,7 @@ from .detectors import run_detectors
 from .drift import DriftReport, detect_drift, learn_unparsed_dates
 from .errors import CleanFrameError, CleanFrameWarning, DriftError
 from .executor import execute
+from .gates import QualityGate
 from .issues import Issues
 from .planner import Planner, RulesPlanner, plan_recipe
 from .profile import profile_dataframe
@@ -335,8 +336,8 @@ def clean(
         column mapping and validation synthesis.
     llm:
         ``None`` (rules-only, default), a ``"provider/model"`` string, or any object
-        with a ``.complete()`` method. The LLM only writes the recipe; it never sees
-        raw data (see :mod:`cleanframe.llm`).
+        with a ``.complete()`` method. The planner receives metadata by default.
+        Sample exposure can send cell values (see :mod:`cleanframe.llm`).
     mode:
         ``"review"`` (default), ``"auto"``, or ``"strict"``.
     max_tokens_budget:
@@ -452,6 +453,7 @@ def clean(
         source=source,
         log=[*(f"read-fix: {n}" for n in read_notes), *exec_result.log],
         decisions=decision_log,
+        parse_losses=exec_result.parse_losses,
     )
 
 
@@ -496,6 +498,7 @@ def apply_recipe(
     mode: Mode | str = Mode.REVIEW,
     check_drift: bool = True,
     on_drift: str = "error",
+    gate: QualityGate | None = None,
     source: str | None = None,
     sheet: str | int | None = None,
     columns: list[str] | None = None,
@@ -512,6 +515,9 @@ def apply_recipe(
     ``"error"`` (default — raise :class:`~cleanframe.errors.DriftError` so nothing
     is silently corrupted), ``"warn"`` (attach the report and warn, then continue),
     or ``"ignore"``. ``strict`` mode always raises on drift.
+
+    An optional ``gate`` checks the completed batch and raises
+    :class:`~cleanframe.QualityGateFailure` if any limit is breached.
 
     The selection used to plan the recipe (its ``read:`` section) is re-applied when
     ``data`` is a path, unless overridden by an explicit ``sheet``/``columns``/etc.
@@ -563,7 +569,7 @@ def apply_recipe(
     if drift is not None and drift.has_drift:
         log.insert(0, "drift detected: " + "; ".join(f.message for f in drift.findings))
 
-    return CleanResult(
+    result = CleanResult(
         dataframe=exec_result.dataframe,
         recipe=recipe_obj,
         diff=exec_result.diff,
@@ -575,7 +581,11 @@ def apply_recipe(
         source=source,
         log=log,
         drift=drift,
+        parse_losses=exec_result.parse_losses,
     )
+    if gate is not None:
+        gate.check(result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -643,7 +653,9 @@ def suggest_update(
             )
     patched = _patch_recipe_for_drift(original, report_, df)
     if out is not None:
-        patched.save(out)
+        from ._util import check_output_target
+
+        patched.save(check_output_target(out, data if isinstance(data, (str, Path)) else None))
     return patched, report_
 
 

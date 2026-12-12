@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import shutil
@@ -13,6 +14,41 @@ from importlib.metadata import version
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def check_replay(cli: str, work: Path) -> None:
+    """Exercise both new paths with the installed console script, outside the checkout."""
+    source = work / "batch.csv"
+    recipe = work / "batch.yaml"
+    cleaned = work / "batch.clean.csv"
+    held = work / "held.csv"
+    shutil.copyfile(ROOT / "examples/messy_customers.csv", source)
+    shutil.copyfile(ROOT / "examples/customer.recipe.yaml", recipe)
+    base = [cli, "apply", source.name, "--recipe", recipe.name, "--json"]
+    preview = subprocess.run(
+        [*base, "--dry-run", "--min-rows-out", "5", "--max-quarantine-rate", "0.2",
+         "--max-parse-losses", "0"], cwd=work, capture_output=True,
+    )
+    if preview.returncode or set(work.iterdir()) != {source, recipe}:
+        raise SystemExit(f"Installed wheel failed file-free replay: {preview.stderr!r}")
+    payload = json.loads(preview.stdout)
+    if (payload["dry_run"], payload["outputs"], payload["rows_out"],
+            payload["rows_quarantined"], sum(payload["changes_by_column"].values())) != (
+            True, {}, 5, 1, 18):
+        raise SystemExit(f"Unexpected preview counts: {payload}")
+    cleaned.write_bytes(b"previous data")
+    held.write_bytes(b"previous quarantine")
+    before = {p: p.read_bytes() for p in work.iterdir()}
+    blocked = subprocess.run(
+        [*base, "--max-quarantined", "0", "--out", cleaned.name, "--quarantine", held.name],
+        cwd=work, capture_output=True,
+    )
+    if blocked.returncode != 4 or before != {p: p.read_bytes() for p in work.iterdir()}:
+        raise SystemExit(f"Installed wheel failed to protect prior outputs: {blocked.stderr!r}")
+    if json.loads(blocked.stdout)["violations"] != [
+        {"limit": "max_quarantined", "threshold": 0, "actual": 1}
+    ]:
+        raise SystemExit(f"Unexpected quality gate failure: {blocked.stdout!r}")
 
 
 def main() -> None:
@@ -49,7 +85,9 @@ def main() -> None:
         for name in ("out/quarantined.csv", "customer.recipe.patched.yaml", "clean.csv"):
             if not (Path(work) / name).stat().st_size:
                 raise SystemExit(f"Empty quickstart artifact: {name}")
-    print(f"Installed-wheel quickstart and support references passed for {installed}")
+    with tempfile.TemporaryDirectory(prefix="cleanframe-replay-") as work:
+        check_replay(cli, Path(work))
+    print(f"Installed-wheel quickstart, replay and support references passed for {installed}")
 
 
 if __name__ == "__main__":

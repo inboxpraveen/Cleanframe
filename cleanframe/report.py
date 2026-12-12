@@ -197,15 +197,16 @@ _CLEAN_BODY = """
 
 {% if changes_by_col %}
 <h2>Changed cells</h2>
+{% if d.truncated %}<p>Detail limited to {{ d.stored_changes }} of {{ d.changed_cells }} changes. Column totals include every change.</p>{% endif %}
 {% for col, rows in changes_by_col.items() %}
 <div style="margin-bottom:18px">
   <div style="font-weight:650;margin-bottom:8px">{{ col }} <span class="badge">{{ rows.total }} changed</span></div>
-  <div class="scroll"><table class="data">
+  {% if rows.sample %}<div class="scroll"><table class="data">
     <thead><tr><th>row</th><th>before</th><th></th><th>after</th></tr></thead>
     <tbody>
     {% for r in rows.sample %}<tr><td>{{ r.row_id }}</td>
       <td class="before">{{ r.before }}</td><td class="arrow">&rarr;</td><td class="after">{{ r.after }}</td></tr>{% endfor %}
-    </tbody></table></div>
+    </tbody></table></div>{% endif %}
   {% if rows.total > rows.sample|length %}<div class="l" style="color:var(--muted);font-size:12px;margin-top:6px">
     … and {{ rows.total - rows.sample|length }} more</div>{% endif %}
 </div>
@@ -316,9 +317,11 @@ def render_clean_report(
 ) -> str:
     """Render the cleaning report (diff, structure changes, quarantine)."""
     changes_by_col = {}
-    for col, changes in diff.changes_by_column().items():
+    detail = diff.changes_by_column()
+    for col in diff.changed_columns:
+        changes = detail.get(col, [])
         changes_by_col[col] = {
-            "total": len(changes),
+            "total": diff.change_counts.get(col, len(changes)),
             "sample": [
                 {"row_id": c.row_id, "before": _fmt_cell(c.before), "after": _fmt_cell(c.after)}
                 for c in changes[:max_rows_per_column]

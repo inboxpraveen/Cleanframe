@@ -5,8 +5,8 @@
 <h1 align="center">CleanFrame</h1>
 
 <p align="center">
-  <b>The reproducible data-cleaning engine for Python.</b><br/>
-  AI decides once. The recipe runs forever — deterministic, diffable, reviewable.
+  <b>Clean recurring data exports with Python and pandas.</b><br/>
+  Save the steps as YAML, review the changes and reuse the recipe on the next file.
 </p>
 
 <p align="center">
@@ -34,23 +34,62 @@
 
 ---
 
-Every team has that file. The vendor spreadsheet that arrives monthly with dates in three formats. The CRM export where `Bengaluru`, `Bangalore`, and `BLR` are three different cities. The finance sheet with `₹1,20,000` in a column typed as text.
+CleanFrame reads CSV, Excel, JSON and Parquet files. It can standardize dates,
+parse amounts such as `₹1,20,000`, check email addresses and keep failed rows
+in a separate file with the reason for each failure. You can review the steps
+in a YAML recipe and commit it alongside your import job.
 
-You clean it by hand. Next month, it arrives broken in a new way, and you clean it again.
+## What's new in 0.7.0
 
-**CleanFrame ends that loop.** It profiles your data, detects issues, proposes a cleanup plan (with an LLM's help — or without one), executes it with pure pandas, and saves the whole thing as a **recipe**: a versionable YAML file that replays on every future file with **zero AI calls**, and alerts you when the incoming schema drifts.
+Preview an import before replacing last month's data. You can set limits on
+the number of rows that must pass, how many can go into quarantine and how
+many values can fail to parse. CleanFrame checks those limits before writing
+the output. The [release notes](https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.7.0)
+cover changes to CSV and recipe validation.
 
+## Try it on the bundled customer file
+
+```bash
+python -m pip install cleanframe-engine
+cleanframe demo
+cleanframe apply cleanframe-demo/messy_customers.csv --recipe cleanframe-demo/customer.recipe.yaml --dry-run --max-quarantined 1 --json
 ```
-AI suggests.  Pandas executes.  Rules validate.  You approve.  Everything is reproducible.
+
+The demo creates a `cleanframe-demo` directory with the sample data, recipe,
+reports and generated pandas code. The preview reads six rows. Five pass and
+one has an invalid email. Change the limit to `--max-quarantined 0` to see
+the command exit with code 4. The JSON field `violations` shows the limit and
+the observed count.
+
+To save both files, keep the limit on the write command.
+
+```bash
+cleanframe apply cleanframe-demo/messy_customers.csv --recipe cleanframe-demo/customer.recipe.yaml --out clean.csv --quarantine held.csv --max-quarantined 1
 ```
 
-## What's new in 0.6.1
+## Python example
 
-Saved recipes now catch currency changes and missing required columns. Workbook
-replay checks for missing sheets, and CI can gate on the total number of quarantined
-rows. JSON preserves identifiers such as `"000123"`. Streaming and whole-file
-replay apply the same number-format drift checks. Before rolling out new recipes,
-review the [0.6.1 upgrade notes](https://github.com/inboxpraveen/Cleanframe/blob/v0.6.1/CHANGELOG.md#061-2026-12-03).
+```python
+import cleanframe as cf
+
+result = cf.apply_recipe(
+    "cleanframe-demo/messy_customers.csv",
+    "cleanframe-demo/customer.recipe.yaml",
+    gate=cf.QualityGate(min_rows_out=5, max_quarantined=1, max_parse_losses=0),
+)
+print(result.replay_counts())
+result.diff.show()
+```
+
+To create a recipe for a different file, run `cleanframe clean vendor.csv --out-dir review`.
+Inspect the generated YAML and HTML report before scheduling the import.
+In particular, check that similar category names refer to the same thing
+and that each input column maps to the right field. Use `--text` to keep
+identifiers such as `000123` intact.
+
+A schema change stops replay with exit code 3. To try this, use
+`cleanframe-demo/next_month_customers.csv` with the original recipe.
+The demo also writes a proposed update to `customer.recipe.patched.yaml`.
 
 ## Documentation
 
@@ -62,85 +101,21 @@ review the [0.6.1 upgrade notes](https://github.com/inboxpraveen/Cleanframe/blob
 | **[SECURITY.md](https://github.com/inboxpraveen/Cleanframe/blob/main/SECURITY.md)** | Vulnerability reporting |
 | **[CHANGELOG.md](https://github.com/inboxpraveen/Cleanframe/blob/main/CHANGELOG.md)** | Release notes |
 
-## Why not just use an LLM agent on my dataframe?
+## Optional decision models
 
-Because you can't ship "the model probably fixed it" to production. Chat-with-your-data tools are great for exploration and say so themselves — they are not built for pipelines. CleanFrame is built on one rule:
-
-> **The LLM never touches your data. It only writes the plan.**
-
-The plan compiles to deterministic pandas operations. Same input → same output, every time. Every changed cell is tracked. Every step is reviewable, reversible, and exportable as plain Python you can read.
-
-## 30-second demo
-
-No API key, no sample files to download. The demo data ships inside the package:
-
-```bash
-pip install cleanframe-engine
-cleanframe demo
-```
-
-It profiles a messy customer file (HTML report + quality score), cleans it into a recipe, then replays
-that recipe on *next month's* file. That file has a renamed column and a new date format, so the replay
-**stops** and tells you why. Finally the demo drafts the patch that makes it replay cleanly. Every step
-prints the command to run on your own data.
-
-The same thing in Python:
-
-```python
-import pandas as pd
-import cleanframe as cf
-
-df = pd.read_csv("cleanframe-demo/messy_customers.csv")      # written by `cleanframe demo`
-
-result = cf.clean(
-    df,
-    target_schema="cleanframe-demo/customer.schema.yaml",    # or: cf.infer_schema(df)
-    mode="review",                                           # review | auto | strict
-    # decide="typesafe/jev-latest",   # optional decision model for judgment calls (TYPESAFE_API_KEY)
-)
-
-result.diff.show()                # cell-level before/after, git-diff style
-result.recipe.save("customer.recipe.yaml")   # ← the durable artifact
-result.code.save("clean_customers.py")       # plain pandas, no cleanframe dependency
-clean_df = result.dataframe
-result.quarantine                 # rows validation held back, with reasons — never deleted
-```
-
-The sample file has one genuinely invalid email, so the demo quarantines that row and
-cleans the other five.
-
-Next month, the file comes back. No LLM, no tokens, no variance:
-
-```bash
-cleanframe apply new_customers.csv --recipe customer.recipe.yaml --out clean.csv
-```
-
-If the new file's schema drifted (a renamed column, a new currency format), CleanFrame **stops and tells you** instead of silently corrupting data:
-
-```
-⚠ Schema drift detected in new_customers.csv
-  • Column "Amt (INR)" is new — 94% match to recipe column "amount_inr"
-  • 312 value(s) in "signup_date" match no allowed date format (new: 'Jan 5, 26')
-  • 40 of 312 numeric value(s) in "Amount" do not fit the recipe's number format
-    (decimal '.', thousands ','; new: '€1.200,50')
-  Run `cleanframe suggest new_customers.csv --recipe <recipe.yaml> --update` to review a patch.
-```
-
-## Decision models: AI makes the judgment calls, under a 0.9 bar
-
-Some cleaning steps are judgment calls, not parsing. Is `BLR` another name for `Bangalore`? Is `Banglore`
-a typo, or a different place? Does `none` in an *allergies* column mean "missing" or "no allergies"? Which
-column is the schema's `amount_inr`? Rules can't settle these safely. With `decide=`, a **decision model**
-answers each one as a typed question (pick an option, or yes/no) with a probability. That can be
-[Jev](https://typesafe.ai), an open "System One" model, or any LLM through an adapter.
+CleanFrame uses local rules by default. For ambiguous values, a decision
+model can propose whether to merge two labels, treat a token as missing,
+or map a column to a schema field. For example, `BLR` could mean a city
+or an airport code. The right choice depends on your file.
 
 ```bash
 cleanframe clean vendor.csv --decide typesafe/jev-latest --llm-exposure sample
 ```
 
-- **An answer changes data only at p ≥ 0.9** (`decision_threshold`). Below that it is recorded as a
-  suggestion in the recipe and never executed. A confident "no, these differ" vetoes a typo merge the
-  rules would have made.
+- **New model proposals need p ≥ 0.9 by default** (`decision_threshold`). Lower-confidence aliases,
+  null conversions and schema matches stay suggestions. A model can also veto a typo merge.
+  Existing rules can still merge look-alike labels in review or auto mode. Inspect these mappings
+  before committing the recipe.
 - **Asked once, at planning time.** Accepted answers become ordinary recipe ops (`normalize_values`,
   `to_na`, `rename_to`), and every answer is logged in `recipe.meta.decisions`. Replay makes zero AI calls.
 - **Privacy follows `llm_exposure`.** Category values are sent only under `sample`, and only for columns
@@ -148,9 +123,10 @@ cleanframe clean vendor.csv --decide typesafe/jev-latest --llm-exposure sample
 - Backends: `typesafe/…`, `openrouter/typesafe/…`, Liquid AI's `openrouter/liquid/d1-ultra`,
   self-hosted `systemone/…`, offline `rules`, or any `--llm` spec. No SDK is needed.
 
-How good are decision models at this? **[CleanBench](https://github.com/inboxpraveen/Cleanframe/blob/main/bench/README.md)** measures it on hand-labelled messy
-columns full of traps, scoring *safe-apply precision*: of the answers that would change your data, how
-many are right. See [Decision models](https://github.com/inboxpraveen/Cleanframe/blob/main/docs/decisions.md).
+[CleanBench](https://github.com/inboxpraveen/Cleanframe/blob/main/bench/README.md)
+measures how often a proposed edit is correct. A single decision can change
+many cells. On the public scenarios, the rules alone fixed 68 cells and
+changed 16 incorrectly. Review new mappings before replay.
 
 | On CleanBench (60 scenarios, 436 fixable cells) | Accuracy | Safe-apply precision | Cells fixed / corrupted |
 |---|---|---|---|
@@ -161,38 +137,24 @@ many are right. See [Decision models](https://github.com/inboxpraveen/Cleanframe
 
 All seven systems, with latency and cost: [bench/LEADERBOARD.md](https://github.com/inboxpraveen/Cleanframe/blob/main/bench/LEADERBOARD.md).
 
-## Bring your own API key (or no key at all)
+## What a model can see
 
-CleanFrame is LLM-optional and provider-agnostic.
+The default rules and all recipe replays run locally without an API key.
+If you enable a model, the default `metadata` setting shares column names,
+types, statistics and value patterns. Use `llm_exposure="sample"` only
+when you can share sample values with the provider.
 
-| Mode | What runs | Data leaves your machine? |
-|---|---|---|
-| **Rules-only** (default) | Deterministic detectors + heuristics | Never |
-| **Metadata** | LLM sees column names, dtypes, and *value patterns* (regex sketches) — never raw values | Only metadata |
-| **Sample** | LLM sees a small shuffled sample of *values*. Emails, phones and long strings are redacted; other short values (names, cities) are sent verbatim. Passing `llm_exposure="sample"` is the opt-in — there is no separate approval step | Sample values, per the redaction above |
-| **Replay** | Saved recipes | Never — recipes need no LLM |
-| **Decisions** (`decide=`) | Typed questions to a decision model while planning; same exposure rules | Metadata only by default; distinct category values under `sample` |
-
-- Keys come from environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-  `OPENROUTER_API_KEY`, `GROQ_API_KEY`, …). CleanFrame never stores or logs them, and
-  each provider reads **only its own** variable — `OPENAI_API_KEY` is never sent to
-  another provider.
-- Any provider that speaks OpenAI Chat Completions works out of the box —
-  Anthropic (native), OpenAI, OpenRouter, Groq, Together, Fireworks, DeepSeek,
-  Mistral, Google Gemini, xAI, Perplexity, Cohere, plus local Ollama / LM Studio
-  or any custom `OPENAI_BASE_URL`. Spec format: `provider/model`
-  (e.g. `openrouter/anthropic/claude-sonnet-4`, `groq/llama-3.3-70b-versatile`).
-- Cost cap: `cf.clean(..., max_tokens_budget=50_000)` is checked before each call (against an
-  estimate) and again against the usage the provider reports — leave headroom, since a call
-  that overshoots has already been billed.
-- Fully offline / air-gapped operation is a supported first-class mode, not a degraded one.
+The [installation guide](https://github.com/inboxpraveen/Cleanframe/blob/main/docs/installation.md)
+lists provider settings and environment variables. `max_tokens_budget`
+checks estimated usage before each call and reported usage afterward.
+A provider may bill a call that exceeds the estimate.
 
 ## What it cleans
 
 | Problem | Example |
 |---|---|
 | Invisible characters | zero-width spaces, BOMs, non-breaking spaces and decomposed accents (`café` typed two ways) → one normalised form |
-| Column name chaos | `Cust Name`, `customer_name`, `CustomerName` → `customer_name` |
+| Column names | `Cust Name`, `customer_name`, `CustomerName` → `customer_name` |
 | Date formats | `12/01/24`, `1 Jan 2024`, `2024-01-01` → ISO dates |
 | Currency & numbers | `₹1,20,000`, `$1,200`, `-$5`, `(1,200)`, `1.234,56`, `1200 INR` → typed floats (+ a currency column); a value whose grouping is invalid or ambiguous becomes a *counted, warned* null, never a guess |
 | Category variants | `Bengaluru` / `bengaluru ` / `BENGALURU` and typos (`Banglore`, one edit away) → one canonical value; look-alikes such as `Austria`/`Australia` stay apart; abbreviations such as `BLR` need a seed map or a [decision model](https://github.com/inboxpraveen/Cleanframe/blob/main/docs/decisions.md) |
@@ -201,32 +163,24 @@ CleanFrame is LLM-optional and provider-agnostic.
 | Missing values | detected and explained; strategies proposed, never silently applied |
 | Units | `5kg`, `5000 g`, `5 KG` → normalized |
 | Schema mapping | messy file → your target schema, with confidence scores |
-| Outliers | flagged with evidence — **detected, never auto-"fixed"** |
+| Outliers | flagged for review with supporting values |
 
-## Production-ready defaults
+## Running scheduled imports
 
-CleanFrame is built for pipelines, not just demos:
+- Replay row-independent recipes with `--chunksize 100000` for large CSVs.
+  A quality gate checks the entire file, including the last chunk.
+- For an Excel workbook, each processed sheet must pass its own checks.
+  Keep the original workbook if you need its formatting or formulas.
+- The diff stores up to 100,000 cell examples by default. Column totals
+  include every change. A later fill cannot hide a parse failure.
+- `--json` writes one summary to stdout. Exit code 3 means schema drift
+  stopped replay. Exit code 4 means a validation or batch limit failed.
+- Keep the input and use a separate output directory for each run. Each
+  file is replaced independently. Standalone pandas exports omit the runtime
+  gate and drift checks.
 
-- **Plan once, replay forever** — commit recipes; fail on schema drift
-- **Multi-sheet workbooks** — clean every Excel tab into one reviewable recipe; write-back refuses to overwrite the source in place
-- **Out-of-core streaming** — replay row-independent recipes over larger-than-RAM CSVs at chunk-bounded memory
-- **Format auto-detection** — encoding (utf-8 → cp1252) and delimiter sniffed at read time, pinned into the recipe for replay
-- **Bounded memory** — detector sampling (50k values) + capped cell-diff detail (100k); the diff snapshots the op-touched columns (peak is the frame plus those columns — about 2× when most columns are cleaned; use streaming for files that do not fit)
-- **Safe CSV exports** — spreadsheet formula injection escaped by default
-- **Regex guards** — oversized / nested-quantifier patterns rejected
-- **Visible degradation** — missing columns, unparseable values and LLM fallbacks warn instead of failing silently
-- **Quarantine, don't delete** — validation failures are held with reasons
-- **Verbatim reads** — `text=True` keeps leading zeros, literal `NA` and `1e5` exactly as the file has them; otherwise CleanFrame warns about what pandas' type inference changed on read
-- **Never overwrites its input** — writing output over the source file takes an explicit `--overwrite`, and every write lands via a temporary file
-- **Scriptable exits** — distinct exit codes for usage errors, data errors, drift stops and validation failures; `--json` prints one machine-readable summary on stdout
-- **Number-format drift** — a file whose numbers stop fitting the recipe (`€1.200,50` against a `.`-decimal recipe) stops the replay instead of yielding `1.2005`
-- **Strict recipes** — unknown ops/params, duplicate keys and bad regexes fail at *load*; plain YAML keys like `yes`, `010` or `12:30` stay column names
-- **Generated code = executor** — exported pandas embeds the executor's own parsers, and property-based tests check they agree
-- **Plugins that travel** — custom ops/detectors load from entry points, `--plugin` or `CLEANFRAME_PLUGINS`, and can opt in to code export and streaming
-- **Gated AI decisions** — a decision model's answer changes data only at p ≥ 0.9, every answer is logged in the recipe, and replay never calls the model
-- **pandas 1.5 → 3.x** — CI runs the minimum pins, pandas 2 and pandas 3
-
-See the [Production Guide](https://github.com/inboxpraveen/Cleanframe/wiki/Production-Guide).
+See the [production guide](https://github.com/inboxpraveen/Cleanframe/wiki/Production-Guide)
+for limits, workbook behavior and error handling.
 
 ## Data CI on GitHub
 
@@ -234,20 +188,21 @@ Fail a pull request when a data file drifts from its committed recipe:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: inboxpraveen/Cleanframe/action@v0.6.1
+- uses: inboxpraveen/Cleanframe/action@v0.7.0
   with:
     files: data/incoming/*.csv
     recipe: recipes/customer.recipe.yaml
+    max-quarantined: "0"
 ```
 
-Every file is replayed, the job summary gets a per-file table, and the check fails on schema drift
-(exit 3) or a failing validation (exit 4). See [GitHub Action](https://github.com/inboxpraveen/Cleanframe/blob/main/docs/github-action.md).
+The Action reports the result for each file. Omit `out-dir` for a dry run.
+The [Action guide](https://github.com/inboxpraveen/Cleanframe/blob/main/docs/github-action.md)
+lists the available inputs and outputs.
 
-## Use it from your AI agent
+## Agent integrations
 
-Coding agents love to "just fix the CSV" with throwaway pandas that nobody reviews and nothing replays.
-Give them CleanFrame instead, and they write a **recipe**: reviewed in git, replayed deterministically,
-stopped by drift.
+The MCP server lets an agent profile a file, suggest a recipe and check
+for drift. Save the recipe in the repository so another person can review it.
 
 ```bash
 npx skills add inboxpraveen/Cleanframe          # Agent Skill: Claude Code, Codex, Cursor, …
@@ -261,10 +216,10 @@ Tools: `profile_data`, `suggest_recipe`, `apply_recipe`, `check_drift`, `explain
 
 <!-- mcp-name: io.github.inboxpraveen/cleanframe -->
 
-## The recipe: your durable artifact
+## Example recipe
 
 ```yaml
-# customer.recipe.yaml — generated by CleanFrame, edited by you, owned by git
+# customer.recipe.yaml
 version: 1
 # source_fingerprint: {...}   ← stamped automatically; drives drift detection
 columns:
@@ -292,25 +247,8 @@ validate:
 A worked example ships in [`examples/`](https://github.com/inboxpraveen/Cleanframe/tree/main/examples) (`messy_customers.csv`,
 `customer.schema.yaml`, `customer.recipe.yaml`).
 
-Recipes are reviewed in PRs like code, replayed in CI/Airflow/dbt, and exported as
-plain pandas via `result.code` — CleanFrame plays *with* your validation stack,
-not against it.
-
-## How it compares
-
-| | CleanFrame | PandasAI | Great Expectations / pandera | YData Profiling | OpenRefine | Flatfile / OneSchema |
-|---|---|---|---|---|---|---|
-| Fixes data (not just reports) | ✅ | ⚠️ ad-hoc | ❌ validates only | ❌ profiles only | ✅ | ✅ |
-| Deterministic & reproducible | ✅ recipes | ❌ | ✅ | ✅ | ⚠️ manual | ⚠️ |
-| Production pipelines | ✅ | ❌ (exploration tool) | ✅ | ⚠️ | ❌ GUI | ✅ |
-| Python-native library + CLI | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ JS widget / SaaS |
-| Works with zero LLM / offline | ✅ | ❌ | ✅ | ✅ | ✅ | ⚠️ |
-| Cell-level diff & lineage | ✅ | ❌ | ❌ | ❌ | ⚠️ | ⚠️ |
-| Schema-drift alerts on re-import | ✅ | ❌ | ⚠️ | ❌ | ❌ | ✅ ($6k+/yr) |
-| AI judgment calls gated by probability, frozen for replay | ✅ | ❌ | ❌ | ❌ | ❌ | ⚠️ |
-| Free & open source | ✅ Apache-2.0 | ✅ | ✅ | ✅ | ✅ | ❌ |
-
-Use PandasAI to *explore*. Use pandera/GX to *guard*. Use **CleanFrame to fix — repeatably.**
+You can review the recipe in a pull request, replay it in a scheduled job
+or use `result.code` to export the transforms as plain pandas.
 
 ## Architecture
 
@@ -328,7 +266,7 @@ Profiler ─→ Issue Detectors ─→ [Decisions] ─→ Planner ────�
                                         Validator · Cell-diff · HTML report
 ```
 
-Detectors and ops are plugins — write your own in ~30 lines:
+You can register a custom operation and detector in Python.
 
 ```python
 @cf.register_op("normalize_iban", streamable=True,
@@ -341,7 +279,7 @@ def detect_iban(series: pd.Series) -> cf.Issues: ...   # propose cf.Op("normaliz
 ```
 
 Package it under the `cleanframe.plugins` entry-point group and `cleanframe apply` in CI
-finds it — see the [plugin guide](https://github.com/inboxpraveen/Cleanframe/wiki/Plugins).
+finds it. See the [plugin guide](https://github.com/inboxpraveen/Cleanframe/wiki/Plugins).
 
 ## Install
 
@@ -358,51 +296,29 @@ pip install "cleanframe-engine[all]"
 pip install "cleanframe-engine @ git+https://github.com/inboxpraveen/Cleanframe"
 ```
 
-Python 3.10+. The distribution is [`cleanframe-engine`](https://pypi.org/project/cleanframe-engine/); the import package is
+Python 3.10+. The distribution is [`cleanframe-engine`](https://pypi.org/project/cleanframe-engine/). The import package is
 `cleanframe` (`import cleanframe as cf`), and the CLI is `cleanframe` (or
 `python -m cleanframe`).
 
-## Roadmap
-
-- [x] Profiler, core detectors (dates, currency, categories, dedup, nulls, schema mapping)
-- [x] Recipe format v1 + replay + drift detection
-- [x] HTML reports, cell-level diff
-- [x] Production safety guards (sampling, CSV sanitisation, regex limits, diff caps)
-- [x] Multi-sheet Excel workbooks (clean every tab, safe write-back)
-- [x] Selective ingestion (sheet / columns / rows)
-- [x] Out-of-core streaming replay (larger-than-RAM CSVs)
-- [x] Read-time format auto-correction (encoding + delimiter)
-- [x] Plugin discovery; custom ops that export and stream
-- [x] `--json` run summaries, library logging, property-based invariant tests
-- [x] Decision models (`decide=`): typed, probability-gated judgment calls frozen into recipes
-- [x] CleanBench: a public benchmark and leaderboard for data-cleaning decisions
-- [x] MCP server + Agent Skill; GitHub Action for data CI; in-browser playground; `cleanframe demo`
-- [ ] Decision questions for more judgment calls (unit families, near-duplicate rows), with per-question calibration from CleanBench
-- [ ] pandera / GX / dbt exporters
-- [ ] Polars backend
-- [ ] Recipe registry for teams
-
 ## Contributing
 
-The detector plugin system exists so the community owns the long tail of messy-data weirdness. Good first issues are tagged [`good-first-detector`](https://github.com/inboxpraveen/Cleanframe/issues). See [CONTRIBUTING.md](https://github.com/inboxpraveen/Cleanframe/blob/main/CONTRIBUTING.md).
+The [contributor guide](https://github.com/inboxpraveen/Cleanframe/blob/main/CONTRIBUTING.md)
+covers detectors, operations and tests. If you report a parsing issue, include a
+small example with invented values and the output you expected.
 
 ## Sponsoring
 
-CleanFrame is free, Apache-2.0, and will stay that way. No feature is paywalled for a person with a laptop
-and a messy CSV. If it saves your team recurring hours, [sponsorship](https://github.com/sponsors/inboxpraveen)
-funds detector coverage, CleanBench runs on new models, and fast fixes for anything that costs you data.
+CleanFrame is free under the Apache 2.0 license.
+[Sponsorship](https://github.com/sponsors/inboxpraveen) funds new detectors,
+benchmark runs and fixes for data import problems.
 
 | Tier | What you get |
 |---|---|
 | **$5/mo** | Your name in the sponsors list |
-| **$25/mo** | Your name and a link in this README; issues you open are looked at first |
-| **$100/mo**: retainer, patch on demand | I build the recipe for one recurring file (a vendor export, a settlement report, a CRM dump). You own it and run it; when the format changes, I patch it within 3 business days |
-| **$150/mo**: company sponsor | A short section near the top of this README with your logo, a link and two or three lines you write, plus a mention in the release notes |
-| **$200/mo**: retainer, monthly run | Patch on demand, plus I run the recipe on each new file and send the cleaned output with a cell-level diff, and one custom detector per quarter. Your data stays on my machine, is never shared or used for training, and is deleted after 30 days |
-| **$250 one-time**: recipe build | Send one file. You get a schema and a complete recipe committed to your repo, the cleaned output with a report and a diff of every changed cell, a 30-minute handover call, and 30 days of support |
+| **$25/mo** | Your name and a link in this README. Issues you open are looked at first |
+| **$100/mo** for patches on demand | I build the recipe for one recurring file (a vendor export, a settlement report, a CRM dump). You own it and run it. When the format changes, I patch it within 3 business days |
+| **$150/mo** for company sponsorship | A short section near the top of this README with your logo, a link and two or three lines you write, plus a mention in the release notes |
+| **$200/mo** for a monthly run | Patch on demand, plus I run the recipe on each new file and send the cleaned output with a cell-level diff, and one custom detector per quarter. Your data stays on my machine, is never shared or used for training, and is deleted after 30 days |
+| **$250** for a one-time recipe build | Send one file. You get a schema and a complete recipe committed to your repo, the cleaned output with a report and a diff of every changed cell, a 30-minute handover call, and 30 days of support |
 
 The [Sponsors page](https://github.com/sponsors/inboxpraveen) has the current tiers and terms.
-
----
-
-<p align="center"><i>Profile it once. Recipe it forever.</i></p>

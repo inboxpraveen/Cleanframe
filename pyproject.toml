@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 # The PyPI distribution is "cleanframe-engine"; the import package stays "cleanframe".
 name = "cleanframe-engine"
 dynamic = ["version"]
-description = "The reproducible data-cleaning engine for Python. AI writes the recipe once; the recipe runs forever — deterministic, diffable, reviewable."
+description = "Clean CSV, Excel, JSON and Parquet files with reusable pandas recipes. Check schema drift and quarantine invalid rows before writing output."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"

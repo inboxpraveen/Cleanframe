@@ -8,7 +8,7 @@ recipes against your data files. It fails the build when a file's schema has dri
 or a validation fails, and it writes a readable table to the job summary.
 
 ```yaml
-- uses: inboxpraveen/Cleanframe/action@v0.6.1
+- uses: inboxpraveen/Cleanframe/action@v0.7.0
   with:
     files: data/incoming/*.csv
     recipe: recipes/customer.recipe.yaml
@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Replay committed recipes
-        uses: inboxpraveen/Cleanframe/action@v0.6.1
+        uses: inboxpraveen/Cleanframe/action@v0.7.0
         with:
           files: |
             data/incoming/*.csv
@@ -78,10 +78,14 @@ cleanframe clean data/incoming/sample.csv --recipe recipes/customer.recipe.yaml
 |-------|---------|---------|
 | `files` | *(required)* | Data files to check, as paths or globs (`**` recurses), relative to the workspace root. Put one per line (a YAML `\|` block; paths may contain spaces and `#` lines are comments), or separate them with spaces on a single line. **A pattern that matches no file fails the run** (exit `2`) instead of passing silently. Directories are skipped and a file matched twice is replayed once |
 | `recipe` | *(required)* | Path of the committed recipe YAML to replay. One recipe per step: use a [matrix](#several-recipes) for more |
-| `out-dir` | *(empty)* | Write the cleaned data here as `<stem>.clean.csv` (`<stem>.clean.xlsx` for Excel inputs). When empty, the run only checks: `apply` always writes, so its outputs go to a scratch directory under `$RUNNER_TEMP` that is deleted with the job. Two inputs with the same stem (`a/x.csv`, `b/x.csv`) are refused in `out-dir` mode rather than overwriting each other |
+| `out-dir` | *(empty)* | Write cleaned files here as `<stem>.clean.csv` or `<stem>.clean.xlsx`. The action rejects conflicting filenames. Leave empty for a dry run. Older pinned CLIs use a scratch directory under `$RUNNER_TEMP` |
 | `mode` | `review` | `review`, `auto` or `strict`, passed to `--mode`. `strict` fails a file on any drift or any failing validation |
 | `on-drift` | `error` | `error` stops a drifted file (exit `3`). In review and auto mode, `warn` passes `--force` and continues to validation. A successful replay reports drift in the summary and a warning annotation. A missing required field fails validation (exit `4`). **`mode: strict` always stops on drift** |
 | `fail-on-quarantine` | `false` | When `true`, a file with quarantined rows fails with exit `4`. If the installed CLI omits a valid quarantine count, the gate fails with exit `1`. By default quarantining is counted and the check passes |
+| `min-rows-out` | *(empty)* | Minimum cleaned rows per file or processed sheet |
+| `max-quarantined` | *(empty)* | Maximum distinct rows held per file or processed sheet |
+| `max-quarantine-rate` | *(empty)* | Maximum fraction of input rows held, from 0 to 1 |
+| `max-parse-losses` | *(empty)* | Maximum source cells lost to parse failures, including subsequent fills |
 | `cleanframe-version` | *(empty)* | The CleanFrame to install: an exact version (`0.5.0`), a PEP 440 specifier (`>=0.5,<0.6`) or `latest`. When empty, the action installs the CleanFrame that matches its own ref (see [Versioning](#versioning)). Must be `0.4.0` or later |
 | `python-version` | `"3.12"` | Python for the action's environment (3.10 or later). Quote it: YAML reads `3.10` as `3.1`. Empty uses `python3`/`python` from `PATH`, for self-hosted runners without `actions/setup-python` |
 | `extra-packages` | *(empty)* | Extra pip requirements installed next to CleanFrame, separated by spaces or newlines. Use `openpyxl` for Excel, `pyarrow` for Parquet, or your [plugin](#custom-ops-plugins) package |
@@ -115,6 +119,11 @@ The CleanFrame CLI's exit codes are a contract, and the action keeps them:
 Without `mode: strict`, a plain validation failure **quarantines** the rows and exits
 `0`. Use `fail-on-quarantine: true` to fail on those rows too.
 
+The four optional numeric limits require version 0.7.0 or later of both the action and CLI.
+They stop the failing file before publication and report each breach in
+`payload.violations`. Use `max-quarantined: "0"` to prevent publication when any
+row is held. A pinned CLI without the requested flags returns a usage error.
+
 ## The job summary
 
 Each run appends a section like this to the workflow run's summary page:
@@ -125,10 +134,10 @@ Each run appends a section like this to the workflow run's summary page:
 >
 > | | File | Result | Changed cells | Quarantined | Drift findings / details |
 > |:-:|:--|:--|--:|--:|:--|
-> | ✅ | data/jan.csv | Passed | 18 | 1 | — |
-> | 🛑 | data/feb.csv | Schema drift (exit 3) | — | — | • **warning** Column "Total Amount" is new — 67% match to recipe column "Amount"<br>• **warning** Column "Loyalty Tier" is new and unrecognised |
+> | ✅ | data/jan.csv | Passed | 18 | 1 | n/a |
+> | 🛑 | data/feb.csv | Schema drift (exit 3) | n/a | n/a | • **warning** Column "Total Amount" is new, a 67% match to recipe column "Amount"<br>• **warning** Column "Loyalty Tier" is new and unrecognised |
 >
-> **❌ 1 of 2 files failed** — worst exit code 3 (schema drift). 18 cells changed · 1 row quarantined.
+> **❌ 1 of 2 files failed**. Worst exit code 3 (schema drift). 18 cells changed · 1 row quarantined.
 
 The section ends with recovery instructions for each failure. For a single-frame recipe,
 run `cleanframe suggest FILE --recipe RECIPE --update` locally and review the draft.
@@ -167,7 +176,7 @@ jobs:
             files: data/orders/**/*.csv
     steps:
       - uses: actions/checkout@v7
-      - uses: inboxpraveen/Cleanframe/action@v0.6.1
+      - uses: inboxpraveen/Cleanframe/action@v0.7.0
         with:
           files: ${{ matrix.files }}
           recipe: ${{ matrix.recipe }}
@@ -187,7 +196,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Replay
         id: cleanframe
-        uses: inboxpraveen/Cleanframe/action@v0.6.1
+        uses: inboxpraveen/Cleanframe/action@v0.7.0
         continue-on-error: true          # keep going so the next step can react
         with:
           files: data/landing/**/*.csv
@@ -203,7 +212,7 @@ jobs:
 ### Keep the cleaned files
 
 ```yaml
-      - uses: inboxpraveen/Cleanframe/action@v0.6.1
+      - uses: inboxpraveen/Cleanframe/action@v0.7.0
         id: cleanframe
         with:
           files: data/incoming/*.csv
@@ -252,12 +261,12 @@ set `CLEANFRAME_PLUGINS: my_pkg.cleanframe_plugin` under the step's `env:`.
 
 ```yaml
         with:
-          cleanframe-version: "0.6.1"
+          cleanframe-version: "0.7.0"
 ```
 
 ## Versioning
 
-- **`uses: inboxpraveen/Cleanframe/action@v0.6.1`**: with `cleanframe-version` left
+- **`uses: inboxpraveen/Cleanframe/action@v0.7.0`**: with `cleanframe-version` left
   empty, CleanFrame is installed **from the same checkout as the action**. The action
   and the library are always the same release.
 - **`uses: inboxpraveen/cleanframe-action@v1`** (once published to the Marketplace):

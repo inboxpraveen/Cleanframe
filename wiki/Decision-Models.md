@@ -54,7 +54,7 @@ cleanframe clean vendor_export.csv --decide typesafe/jev-latest --llm-exposure s
 | `systemone/<model>` | Any self-hosted Jev-compatible server (imajev, Laya, …) at `SYSTEMONE_BASE_URL` | `SYSTEMONE_API_KEY` (optional) |
 | `rules` | CleanFrame's own heuristics, offline: a dry run and the benchmark baseline | none |
 | any LLM spec (`anthropic/claude-sonnet-4-6`, `ollama/qwen3`, …) | The LLM, through the same typed questions | the provider's usual key |
-| an object with `.decide(state, questions)` | Your own backend | — |
+| an object with `.decide(state, questions)` | Your own backend | User supplied |
 
 Jev-compatible backends speak TypeSafe's **System One** contract
 (`POST /v1/systemone` with `model`, `state` and named `questions`). CleanFrame
@@ -99,7 +99,7 @@ arithmetic and dates, so those stay with CleanFrame's deterministic parsers.
 
 ## The policy: who gets to change your data
 
-* **Changing data needs `p ≥ max(mode threshold, decision_threshold)`** (0.9 by
+* **New model proposals need `p ≥ max(mode threshold, decision_threshold)`** (0.9 by
   default; strict mode's 0.85 never lowers it). This covers merging an alias,
   turning a token into a missing value and renaming a column onto a schema field.
   `cf.clean` runs the recipe immediately, so the bar is the gate.
@@ -107,8 +107,10 @@ arithmetic and dates, so those stay with CleanFrame's deterministic parsers.
   `recipe.meta.decisions` and as a `decision_suggestion` issue, and it is never
   executed. A human can copy it into the recipe.
 * **Undoing a rules merge needs only `p > 0.5`.** A confident "no, these are
-  different" keeps two spellings apart, which cannot corrupt data. Confirming every
-  typo merge in a column lifts that fix to 0.9 confidence, so it survives `strict`.
+  different" keeps two spellings apart. Existing rules can still merge two
+  labels in review or auto mode when the model is uncertain or unavailable.
+  Confirming every typo merge in a column above the decision threshold lifts
+  that fix to 0.9 confidence, so it survives `strict`.
 * For a choice, CleanFrame gates on the smaller of the option's probability and
   the model's reported confidence.
 * A group of aliases (`BLR`, `Bengaluru`, `Bangalore`) takes the **most frequent**

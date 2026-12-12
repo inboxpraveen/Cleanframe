@@ -89,6 +89,8 @@ class CleanResult:
     drift: DriftReport | None = None
     #: What the decision backend was asked and what was applied (``clean(decide=...)``).
     decisions: DecisionLog | None = None
+    #: Source cells a transform could not parse, even if later filled.
+    parse_losses: dict[str, int] = field(default_factory=dict)
 
     @property
     def code(self) -> CodeArtifact:
@@ -115,11 +117,24 @@ class CleanResult:
     def summary(self) -> dict:
         s = self.diff.summary()
         s["quarantined"] = int(len(self.quarantine))
+        s["parse_losses"] = dict(self.parse_losses)
         if self.quality is not None:
             s["quality_before"] = self.quality.score
         if self.decisions is not None:
             s["decisions"] = self.decisions.summary()
         return s
+
+    def replay_counts(self) -> dict:
+        """Exact batch totals, with the same keys as StreamSummary.replay_counts()."""
+        return {
+            "rows_in": self.diff.n_rows_before,
+            "rows_out": self.diff.n_rows_after,
+            "rows_dropped": len(self.diff.dropped_rows),
+            "rows_quarantined": len(self.quarantine),
+            "changed_cells": self.diff.changed_cells,
+            "changes_by_column": dict(self.diff.change_counts),
+            "parse_losses": dict(self.parse_losses),
+        }
 
     def save_all(self, prefix: str | Path) -> dict[str, Path]:
         """Save recipe, code, cleaned data, and report next to ``prefix``."""

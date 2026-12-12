@@ -22,6 +22,8 @@ import os
 import re as _re
 import warnings
 import zipfile
+from collections.abc import Iterator
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ from ._util import (
     looks_like_code_values,
     sanitize_dataframe_for_csv,
     sanitize_dataframe_for_spreadsheet,
+    temporary_sibling,
 )
 from .errors import CleanFrameError, CleanFrameWarning, OutputError
 
@@ -137,7 +140,12 @@ def _delimiter_hint(path: Path, encoding: str, sep: str | None, blank_lines: int
     return ""
 
 
-def _check_csv_header(path: Path, encoding: str, sep: str | None, blank_lines: int) -> None:
+def _blank_csv_line(line: str, delimiter: str) -> bool:
+    # A tab by itself is two empty fields in TSV. Quoted whitespace is data.
+    return delimiter not in line and not line.strip(" \r\n\t")
+
+
+def _check_csv_header(path: Path, encoding: str, sep: str | None, blank_lines: int) -> int:
     """Refuse duplicate or blank CSV headers instead of letting pandas rename them.
 
     pandas turns a repeated ``name`` into ``name.1`` and a blank one into
@@ -145,15 +153,27 @@ def _check_csv_header(path: Path, encoding: str, sep: str | None, blank_lines: i
     A title row above the real header is the usual cause, so the error suggests
     ``header_row=`` when it can find the header.
     """
+    delimiter = "," if sep is None else sep
+    if not isinstance(delimiter, str) or len(delimiter) != 1 or delimiter in "\r\n\x00":
+        raise CleanFrameError(f"sep must be a single delimiter character, got {sep!r}.")
     try:
         with open(path, encoding=encoding, newline="") as fh:
             for _ in range(blank_lines):
                 fh.readline()
             line = fh.readline()
+            # pandas skips blank records before the header even without
+            # format detection, including when replaying a hand-written recipe.
+            while line and _blank_csv_line(line, delimiter):
+                blank_lines += 1
+                line = fh.readline()
+            if not line:
+                return blank_lines
+            # A quoted header may span several physical lines.
+            fields = next(_csv.reader(chain((line,), fh), delimiter=delimiter))
+    except _csv.Error as exc:
+        raise CleanFrameError(f"Could not read the header of {path.name}: {exc}.") from exc
     except (OSError, UnicodeDecodeError, LookupError):
-        return
-    if not line.strip():
-        return
+        return blank_lines
     from .readfix import _SEP_DIRECTIVE_RE
 
     directive = _SEP_DIRECTIVE_RE.fullmatch(line.rstrip("\r\n"))
@@ -164,8 +184,7 @@ def _check_csv_header(path: Path, encoding: str, sep: str | None, blank_lines: i
             f"Pass header_row={blank_lines + 1} and sep={found!r} (CLI --header-row "
             f"{blank_lines + 1} --sep '{found}'); clean() and report() handle it for you."
         )
-    fields = next(_csv.reader([line.rstrip("\r\n")], delimiter=sep or ","), None)
-    if not fields or len(fields) < 2:
+    if len(fields) == 1 and fields[0].strip():
         hint = _header_hint(path, encoding, sep, blank_lines)
         if hint:
             # "The header is on line 2" would be the wrong advice for a file that is simply
@@ -179,13 +198,12 @@ def _check_csv_header(path: Path, encoding: str, sep: str | None, blank_lines: i
                 f"The first row of {path.name} has a single field, but the rows below are "
                 f"wider - it looks like a title, not a header.{hint}"
             )
-        return
+        return blank_lines
     names = [f.strip() for f in fields]
     if any(not n for n in names):
         raise CleanFrameError(
             f"{path.name} has an empty column name in its header row "
-            f"(position {names.index('') + 1} of {len(names)}). Name every column, or "
-            "select the ones you need with columns=."
+            f"(position {names.index('') + 1} of {len(names)}). Name every column."
             + _header_hint(path, encoding, sep, blank_lines)
         )
     seen: dict[str, int] = {}
@@ -195,9 +213,10 @@ def _check_csv_header(path: Path, encoding: str, sep: str | None, blank_lines: i
     if dups:
         raise CleanFrameError(
             f"{path.name} has duplicate column name(s) {dups} in its header row. "
-            "CleanFrame needs unique names - rename them in the file, or select a "
-            "subset with columns=." + _header_hint(path, encoding, sep, blank_lines)
+            "CleanFrame needs unique names - rename them in the file."
+            + _header_hint(path, encoding, sep, blank_lines)
         )
+    return blank_lines
 
 
 #: Text-file scans run over at most this many records (bounded, O(1) memory).
@@ -215,7 +234,17 @@ def _refuse_nul_bytes(path: Path, encoding: str) -> None:
     ``clean`` has always refused such a file; ``read_frame`` now does too, instead of
     handing back quietly shortened values. UTF-16/32 text legitimately contains NULs.
     """
+    if not isinstance(encoding, str) or not encoding:
+        raise CleanFrameError(f"Expected an encoding name, got {encoding!r}.")
     if encoding.lower().replace("_", "-").startswith(("utf-16", "utf-32", "utf16", "utf32")):
+        # Check decoded characters, since most ASCII bytes have zero padding.
+        try:
+            with path.open(encoding=encoding) as text:
+                while block := text.read(_NUL_CHUNK):
+                    if "\x00" in block:
+                        raise CleanFrameError(f"{path.name} contains an embedded NUL character.")
+        except (OSError, UnicodeError, LookupError):
+            pass  # pandas reports an invalid encoding or truncated input.
         return
     try:
         with open(path, "rb") as fh:
@@ -232,6 +261,117 @@ def _refuse_nul_bytes(path: Path, encoding: str) -> None:
         "truncate values. It is either binary or UTF-16/32 text: pass an explicit "
         "encoding= (e.g. 'utf-16') if it is text, or clean the NULs out of the file."
     )
+
+
+def _width_rows(lines: Iterator[str], delimiter: str) -> Iterator[list[str]]:
+    """Yield one marker per field, preserving empty fields and blank records.
+
+    Only width and presence matter. Skip quoted payloads, including embedded
+    newlines and escaped quotes, without changing csv.field_size_limit() for
+    other threads or buffering a whole multiline field.
+    """
+    for line in lines:
+        if _blank_csv_line(line, delimiter):
+            yield []
+            continue
+        line = line.rstrip("\r\n")
+        if '"' not in line:
+            yield line.split(delimiter)
+            continue
+        row = []
+        start = 0
+        while True:
+            pos = start
+            if line.startswith('"', pos):
+                pos += 1
+                while True:
+                    quote = line.find('"', pos)
+                    if quote < 0:
+                        following = next(lines, None)
+                        if following is None:
+                            raise _csv.Error("unterminated quoted field")
+                        line = following.rstrip("\r\n")
+                        start, pos = -1, 0  # the embedded newline is a value
+                    elif line.startswith('""', quote):
+                        pos = quote + 2
+                    else:
+                        pos = quote + 1
+                        break
+            end = line.find(delimiter, pos)
+            stop = len(line) if end < 0 else end
+            empty = start == stop or (start >= 0 and stop == start + 2 and line.startswith('""', start))
+            row.append("" if empty else "x")
+            if end < 0:
+                break
+            start = end + 1
+        yield row
+
+
+def _check_row_widths(path: Path, kwargs: dict, *, chunked: bool = False) -> None:
+    """Check for surplus nonempty fields before pandas can discard them.
+
+    A chunked parser can silently trim any record. A whole-frame parser can
+    do so when the first record is wide, or when reading selected columns.
+    Keep accepting exports padded with trailing empty fields.
+    """
+    delimiter = kwargs.get("sep") or ","
+    skip = kwargs.get("skiprows") or []
+    skipped = set(range(skip) if isinstance(skip, int) else skip)
+    limit = kwargs.get("nrows")
+    try:
+        with path.open(encoding=kwargs.get("encoding", _CSV_READ_ENCODING), newline="") as handle:
+            records = _width_rows(handle, delimiter)
+            width = None
+            count = 0
+            for number, row in enumerate(records):
+                if number in skipped or not row:
+                    continue
+                if width is None:
+                    width = len(row)
+                    if limit == 0:
+                        break
+                    continue
+                count += 1
+                if len(row) > width and any(row[width:]):
+                    raise CleanFrameError(
+                        f"{path.name}: data row {count} has {len(row)} fields but the header "
+                        f"has {width}. Fix the extra field(s) to avoid losing values."
+                    )
+                # Without projection the whole-file parser rejects later
+                # overflow itself, unless a wide first row set its width.
+                if count == 1 and not chunked and "usecols" not in kwargs and len(row) <= width:
+                    break
+                if count == limit:
+                    break
+    except _csv.Error as exc:
+        raise CleanFrameError(f"Could not verify field counts in {path.name}: {exc}.") from exc
+    except (OSError, UnicodeError, LookupError):
+        return  # pandas reports the input failure with encoding and location.
+
+
+def _csv_skiprows(path: Path, kwargs: dict, skiprows, offset: int) -> list[int] | None:
+    """Map public, one-based data row numbers to pandas CSV record indices."""
+    requested = _pandas_skiprows(skiprows, offset)
+    if not requested or len(requested) == offset:
+        return requested
+    targets = {i - offset for i in requested[offset:]}
+    last = max(targets)
+    indices = list(range(offset))
+    data_row = 0
+    try:
+        with path.open(encoding=kwargs["encoding"], newline="") as handle:
+            records = _width_rows(handle, kwargs.get("sep") or ",")
+            for number, row in enumerate(records):
+                if number <= offset or not row:
+                    continue
+                data_row += 1
+                if data_row in targets:
+                    indices.append(number)
+                if data_row >= last:
+                    break
+    except (OSError, UnicodeError, LookupError, _csv.Error) as exc:
+        raise CleanFrameError(f"Could not select rows in {path.name}: {exc}.") from exc
+    return indices or None
 
 
 def _warn_csv_shape(path: Path, encoding: str, sep: str | None, blank_lines: int) -> None:
@@ -850,11 +990,11 @@ def _read_frame(
             for key, value in _text_kwargs().items():
                 kwargs.setdefault(key, value)
         _refuse_nul_bytes(path, kwargs["encoding"])
-        _check_csv_header(path, kwargs["encoding"], kwargs.get("sep"), blank_lines)
+        blank_lines = _check_csv_header(path, kwargs["encoding"], kwargs.get("sep"), blank_lines)
         # index_col=False: a row with one field too many (a stray trailing delimiter)
         # otherwise becomes the index and shifts every column one place left.
         kwargs.setdefault("index_col", False)
-        csv_skiprows = _pandas_skiprows(skiprows, blank_lines)
+        csv_skiprows = _csv_skiprows(path, kwargs, skiprows, blank_lines)
         if csv_skiprows is not None:
             kwargs["skiprows"] = csv_skiprows
         if columns is not None:
@@ -873,8 +1013,14 @@ def _read_frame(
             if not isinstance(nrows, int) or isinstance(nrows, bool) or nrows < 0:
                 raise CleanFrameError(f"nrows must be 0 or more, got {nrows!r}.")
             kwargs["nrows"] = nrows
+        _check_row_widths(path, kwargs)
         try:
-            df = pd.read_csv(path, **kwargs)
+            # Only empty trailing fields can remain after the width check.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="Length of header or names", category=pd.errors.ParserWarning
+                )
+                df = pd.read_csv(path, **kwargs)
         except pd.errors.ParserError as exc:
             hint = _header_hint(path, kwargs["encoding"], kwargs.get("sep"), blank_lines)
             if not hint:
@@ -978,25 +1124,21 @@ def write_frame(
             "Writing legacy .xls is not supported: pandas emits .xlsx bytes, which "
             "Excel refuses under an .xls name. Write .xlsx instead."
         )
-    tmp = path.with_name(path.name + ".cf-tmp")
     try:
-        _write_dispatch(df, tmp, suffix, sanitize_csv, kwargs)
-        os.replace(tmp, path)
+        with temporary_sibling(path) as tmp:
+            _write_dispatch(df, tmp, suffix, sanitize_csv, kwargs)
+            os.replace(tmp, path)
     except ImportError as exc:  # pragma: no cover - optional engine missing
-        tmp.unlink(missing_ok=True)
         extra = "parquet" if suffix == ".parquet" else "excel"
         raise OutputError(
             f"Writing {suffix} requires an extra engine ({_detail(exc)}). "
             f"Try `pip install cleanframe-engine[{extra}]`."
         ) from exc
     except CleanFrameError:
-        tmp.unlink(missing_ok=True)
         raise
     except OSError as exc:
-        tmp.unlink(missing_ok=True)
         raise OutputError(f"Could not write {path}: {_detail(exc)}.") from exc
     except Exception as exc:  # noqa: BLE001 - IO boundary
-        tmp.unlink(missing_ok=True)
         raise OutputError(
             f"Could not write {path.name}: {type(exc).__name__}: {_detail(exc)}."
         ) from exc

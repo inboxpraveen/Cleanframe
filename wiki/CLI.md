@@ -48,7 +48,7 @@ Accepted by `report`, `clean`, `apply`, `suggest`, `infer-schema`:
 | `--skiprows N` | Skip the first N data rows; `N,M,...` (any comma, e.g. `81,`) skips those 1-based data rows instead. The header row is always kept |
 | `--header-row N` | The 0-based line the header is on, when title rows sit above it (recorded in the recipe `read:` section) |
 
-`--skiprows` and `--nrows` count *data rows* — identically for CSV, Excel, Parquet and JSON. A negative value is a usage error. Under `--skiprows`/`--nrows` the diff's `row_id` is relative to the loaded slice.
+`--skiprows` and `--nrows` count *data rows* for CSV, Excel, Parquet and JSON. A negative value is a usage error. Under `--skiprows`/`--nrows` the diff's `row_id` is relative to the loaded slice.
 
 ## `demo`
 
@@ -120,7 +120,7 @@ cleanframe clean examples/messy_customers.csv \
 | `--schema PATH` | Target schema YAML |
 | `--llm provider/model` | LLM planner, e.g. `anthropic/claude-sonnet-4-6`, `openrouter/anthropic/claude-sonnet-4`, `groq/llama-3.3-70b-versatile` |
 | `--max-tokens N` | LLM token budget cap |
-| `--llm-exposure none\|metadata\|sample` | What the LLM may see (default: `metadata` — never raw cells) |
+| `--llm-exposure none\|metadata\|sample` | What the LLM may see (default: `metadata`, which excludes raw cells) |
 | `--no-llm-fallback` | Fail instead of degrading to the rules planner when an LLM or decision call fails |
 | `--decide SPEC` | Decision backend for the judgment calls rules leave open: `typesafe/jev-latest`, `openrouter/typesafe/jev-1.14`, `openrouter/liquid/d1-ultra`, `systemone/MODEL`, `rules`, or any `--llm` spec (see [Decision models](Decision-Models)). Category questions need `--llm-exposure sample` |
 | `--decision-threshold P` | Probability a decision needs before it changes data (default `0.9`; the mode's threshold applies if higher) |
@@ -154,8 +154,17 @@ cleanframe apply new.csv --recipe customer.recipe.yaml --force   # ignore drift 
 | `--force` | Apply even when schema drift is detected (`on_drift=ignore`); `--mode strict` stops regardless |
 | `--overwrite` | Allow writing output over the input file (loses the original) |
 | `--chunksize N` | Stream the CSV in chunks of N rows (out-of-core; row-independent recipes only). N must be 1 or more |
+| `--dry-run` | Run the full replay and checks without writing files. Incompatible with `--out`, `--report`, `--quarantine` and `--overwrite` |
+| `--min-rows-out N` | Require at least N cleaned rows |
+| `--max-quarantined N` | Allow at most N distinct quarantined rows |
+| `--max-quarantine-rate F` | Allow at most fraction F of input rows in quarantine (0 to 1) |
+| `--max-parse-losses N` | Allow at most N source cells lost during transforms, including later fills |
 
 Also takes the selection flags plus `--sep`, `--encoding`, `--text`.
+
+[Batch limits](Production-Guide#check-a-batch-before-publishing) are optional. They apply
+to the full file across chunks or to each processed workbook sheet. A breach
+returns exit `4` before publishing the output. `--force` only affects drift.
 
 ## `suggest`
 
@@ -236,12 +245,12 @@ Every name in a workbook recipe's `sheets` mapping is required on replay. A miss
 
 ## `--json` run summary
 
-With `--json`, stdout carries exactly one JSON object — on success **and** on failure — and all the usual
+With `--json`, stdout carries one JSON object on success and on failure. All the usual
 human-readable output goes to stderr, so `cleanframe ... --json | jq` is safe in a pipeline:
 
 ```json
 {
-  "cleanframe_version": "0.5.0",
+  "cleanframe_version": "0.7.0",
   "command": "apply",
   "input": "incoming.csv",
   "status": "ok",
@@ -261,7 +270,18 @@ drift stop adds the findings (`kind`, `severity`, `column`, `message`). Fields d
 `clean --decide`). A usage error (exit `2`) still prints one object, with `"command": null`,
 `"status": "usage_error"`, the argparse message in `error.message`, and no `input` key.
 
-Successful workbook `clean` and `apply` summaries include `sheet_summaries`, keyed by tab name. Each entry gives its `status` (`processed` or `untouched`), `rows_in`, `rows_out`, `rows_dropped`, `rows_quarantined`, `changed_cells`, and `drift`. The top-level counts sum all present tabs, including rows carried through untouched. Dropped rows include those quarantined. The existing `sheets` list names only processed tabs. During replay, top-level drift findings identify their `sheet`, including a required tab that disappeared. `drift` is null when the check was skipped.
+Single-table runs report `rows_in`, `rows_out`, `rows_dropped` (including quarantine),
+`rows_quarantined`, `changed_cells`, `changes_by_column` (output names) and
+`parse_losses` (source names). A preview has `dry_run: true` and empty `outputs`.
+When limits fail, `violations` lists each `limit`, `threshold` and `actual` value.
+
+Workbook `sheet_summaries` identify processed and untouched tabs. Processed tabs
+carry the same counts and their drift findings. Successful workbook totals include
+rows passed through untouched. The `sheets` list names only processed tabs.
+A gate failure names the first `failed_sheet`, reports counts for each processed
+sheet and totals the changed cells and quarantined rows across those sheets.
+Top-level drift findings identify their `sheet`, including a required tab that
+disappeared. `drift` is null when the check was skipped.
 
 ## Exit codes
 
@@ -272,7 +292,7 @@ Successful workbook `clean` and `apply` summaries include `sheet_summaries`, key
 | `2` | Usage error (bad or missing arguments) |
 | `3` | Stopped on schema drift |
 | `4` | Validation failed under an erroring policy |
-| `70` | Internal error (a bug — re-run with `--debug` for a traceback) |
+| `70` | Internal error. Re-run with `--debug` for a traceback |
 | `130` | Interrupted |
 
 `suggest` exits `3` for detected drift, including unresolved findings after `--update`.

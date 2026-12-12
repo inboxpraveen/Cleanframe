@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] (2026-12-12)
+
+### Added
+
+- Run `cleanframe apply --dry-run --json` to preview a complete replay without
+  writing files. For streamed CSVs in Python, pass `out_path=None`.
+- Set a minimum output row count, a maximum quarantine count or rate, and a
+  maximum number of parse failures with `QualityGate`, CLI flags or GitHub
+  Action inputs. A failed check stops the file before publication. The CLI
+  returns exit code 4 and reports the observed values in `violations`.
+- Call `replay_counts()` on a cleaned result or stream summary to get row
+  counts, changes per output column and parse losses per source column.
+
+### Fixed
+
+- A later fill no longer hides a parse failure. Change counts remain exact
+  when the diff runs out of space for examples. Swapped or chained column
+  names retain their original sources.
+- CSV readers preserve headers and record positions around blank lines and
+  quoted newlines. Streamed checks use the same column types as replay.
+- Workbook gate failures report totals across all processed sheets and
+  identify the first failing sheet. A gate also fails when no sheet matches.
+- Writers use separate temporary files. The CLI rejects conflicting output
+  paths and the Action protects other inputs in the same batch.
+
+### Upgrade notes
+
+Existing recipes need no new settings. CSV files with duplicate or blank
+headers, embedded NUL characters or populated fields beyond the header can
+now fail where a reader previously discarded data. Combine repeated plans
+for the same source column into a single list of operations.
+
+Use `max-quarantined: "0"` to stop a file before the Action writes it.
+The existing `fail-on-quarantine` option checks the result after replay.
+Upgrade both the Action and the CLI to 0.7.0 to use the new limits.
+
 ## [0.6.1] (2026-12-03)
 
 ### Fixed
@@ -43,7 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output, use whole-file replay. Test existing JSON recipes on a representative
   batch because preserved string types can trigger an older fingerprint.
 
-## [0.6.0] — 2026-10-26
+## [0.6.0] (2026-10-26)
 
 Reasoning models, Liquid AI's d1-ultra, and files as people really send them. Six current
 reasoning models now plan and decide end to end (three of them used to return nothing), a
@@ -149,7 +185,7 @@ read for what they are, and reading a large workbook takes a sixth of the memory
   chunk warning once, and `StreamSummary.parse_losses` / `ExecutionResult.parse_losses` carry
   the counts per column.
 
-## [0.5.1] — 2026-10-19
+## [0.5.1] (2026-10-19)
 
 One logo everywhere, a README hero made from real output, and a correct row count in `cleanframe demo`.
 
@@ -166,7 +202,7 @@ One logo everywhere, a README hero made from real output, and a correct row coun
 - `cleanframe demo` said "1 duplicate row(s) dropped" for the row it had quarantined. Its summary now
   reports the quarantined row on its own and names duplicates only when the recipe dropped some.
 
-## [0.5.0] — 2026-10-18
+## [0.5.0] (2026-10-18)
 
 Decision models, agents, a playground and data CI. CleanFrame can now ask a typed decision model
 (TypeSafe's Jev, an open "System One" model, or any LLM through an adapter) the judgment calls rules
@@ -275,14 +311,14 @@ release also fixes two pandas 3 bugs and a rules merge that could fold one real 
   URLs (Playground, Funding) added.
 - `docs/cli.md`: the `--json` summary documents `usage_error` and the `decisions` field.
 
-## [0.4.0] — 2026-09-30
+## [0.4.0] (2026-09-30)
 
 A correctness release. An empirical review (26 hard-input probes, a 1M/3M-row benchmark and a
 docs audit that ran every example) found places where CleanFrame produced a **wrong number, a
 wrong merge or a wrong file with no warning**. Every one is fixed, each has a regression test, and
 the invariants that should have caught them now have property-based tests.
 
-### Fixed — silent wrong results
+### Fixes for silent wrong results
 
 - **A new number format no longer replays silently.** Replaying a `.`-decimal recipe on `€1.200,50`
   produced `1.2005`, exit 0, no warning. Numbers are now parsed by structure (below), and `apply_recipe`
@@ -348,18 +384,18 @@ the invariants that should have caught them now have property-based tests.
 - **Plugins that travel.** `cleanframe.plugins`: entry points (`cleanframe.plugins` group), `CLEANFRAME_PLUGINS`,
   `--plugin MODULE`, `cf.load_plugins()`, and lazy discovery when a recipe names an unknown op.
   `register_op(codegen=, helpers=, streamable=)` lets a custom op export as standalone pandas and stream (default-deny). See the new plugin guide.
-- **`--json`**: one machine-readable summary object on stdout (human output to stderr) for every command, on success and failure — including usage errors (`status: usage_error`, exit 2), and `ops`/`detectors` list themselves. A workbook `apply --chunksize` is now refused instead of ignored.
+- **`--json`**: one machine-readable summary object on stdout (human output to stderr) for every command, on success and failure, including usage errors (`status: usage_error`, exit 2), and `ops`/`detectors` list themselves. A workbook `apply --chunksize` is now refused instead of ignored.
 - **`normalize_unicode` op + `unicode` detector**: NFC-normalises text and removes zero-width spaces, word joiners, BOMs and non-breaking spaces (zero-width joiners are kept). It fixes `café` typed two ways splitting a category, and invisible characters that `strip` leaves behind.
 - **Logging**: the library logs through `logging.getLogger("cleanframe")` (silent `NullHandler`); `--verbose` enables INFO.
 - **`header_row=` / `--header-row`** for files with title rows above the header, with a suggested value when the header looks misplaced; read-time warnings for ragged rows and `Total` footer rows; hidden Excel sheets stay hidden on write-back; warnings for uncached formulas and merged cells.
 - **Property-based tests (Hypothesis)** for the parser, generated-code parity, determinism, recipe round-trip, "nothing silently dropped" and streaming parity; `scripts/sync_wiki.py` + a test that keeps `docs/` and `wiki/` identical.
-- More date formats (`%b %d, %y`, `%B %d, %y`, `%d %b, %Y`, `%d.%m.%y`, `%Y.%m.%d`) — appended, so existing recipes are unaffected.
+- More date formats (`%b %d, %y`, `%B %d, %y`, `%d %b, %Y`, `%d.%m.%y`, `%Y.%m.%d`) were appended, so existing recipes are unaffected.
 - A `detect` extra (`charset-normalizer`) that ranks candidate encodings in the refusal message.
 - Unknown `options=` keys warn with a did-you-mean.
 
 ### Performance
 
-- Pure text ops (`parse_number`, `normalize_unit`, `normalize_phone`, `normalize_values`, `extract_currency`, explicit-format `parse_date`, and the email/url/phone/regex validators) now run **once per distinct value** of an all-string column and fan the results out — identical output, 15-25x faster on repetitive columns (1M rows: `parse_number` 4.5 s → 0.17 s, `normalize_unit` 3.8 s → 0.26 s). Measured end to end on a realistic 18-column, 1M-row file: `clean()` 42 s → 29 s, replay 28 s → 16 s.
+- Pure text ops (`parse_number`, `normalize_unit`, `normalize_phone`, `normalize_values`, `extract_currency`, explicit-format `parse_date`, and the email/url/phone/regex validators) now run **once per distinct value** of an all-string column and fan the results out, identical output, 15-25x faster on repetitive columns (1M rows: `parse_number` 4.5 s → 0.17 s, `normalize_unit` 3.8 s → 0.26 s). Measured end to end on a realistic 18-column, 1M-row file: `clean()` 42 s → 29 s, replay 28 s → 16 s.
 - Peak memory is unchanged and is now documented honestly: the frame plus the op-touched columns, about 2x when most columns are cleaned. Use `stream_apply` for row-independent recipes on files that do not fit.
 
 ### Changed
@@ -374,7 +410,7 @@ the invariants that should have caught them now have property-based tests.
 - Streaming `apply` measured at ~270 MB peak for 600k rows at `chunksize=50_000` (docs updated with the baseline).
 - The validation check registry moved into `cleanframe.checks` (internal; removes the last import cycle).
 
-## [0.3.1] — 2026-09-04
+## [0.3.1] (2026-09-04)
 
 First follow-up to the 0.3.0 release, from the CI and code-scanning results that
 only appear once a project is public.
@@ -431,7 +467,7 @@ only appear once a project is public.
 numpy 1.23.5), on Python 3.13 with pandas 2.3.3, and on Python 3.13 with pandas
 3.0.5 and numpy 2.5.2, which is what a fresh `pip install` resolves today.
 
-## [0.3.0] — 2026-09-04
+## [0.3.0] (2026-09-04)
 
 Release-readiness pass driven by a full audit of the CLI, the Python API, packaging and
 the docs. Several fixes change behaviour on purpose: cases that used to pass silently
@@ -449,7 +485,7 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
   number (`+919876543210`) and a negative amount (`-1.5`) survive export unchanged.
 - Recipes and schemas reject **duplicate YAML keys** instead of silently keeping the last.
 
-### Fixed — silent data corruption
+### Fixes for silent data corruption
 
 - `normalize_phone` on a numeric column (one blank cell makes pandas read the column as
   float) appended a spurious trailing digit; `9876543210.0` became `98765432100`.
@@ -482,13 +518,13 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
 - A validation rule written `values: [Yes, No]` matched nothing, because YAML 1.1 reads
   those as booleans. Every spelling of the boolean is now matched, in the executor and in
   the exported code alike.
-- `round: {decimals: 2}` — the documented parameter form — failed to load; only the bare
+- `round: {decimals: 2}` (the documented parameter form) failed to load; only the bare
   `round: 2` worked.
 - The schema dtype alias `str` was listed but not accepted.
 - `excel_sheet_names` left the workbook file handle open, so a later write to the same
   path could fail with a permission error on Windows.
 
-### Fixed — errors that reached users as tracebacks
+### Fixes for errors that reached users as tracebacks
 
 - The CLI has a catch-all: an unexpected exception prints one line plus an invitation to
   re-run with `--debug` (or `CLEANFRAME_DEBUG=1`) instead of a traceback.
@@ -516,7 +552,7 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
 - **Writing output over the input file is refused** unless `overwrite=True` /
   `--overwrite`. A single-sheet clean written back over its own workbook used to leave
   one renamed sheet and delete the rest.
-- Every write goes through a temporary file and is moved into place — cleaned data,
+- Every write goes through a temporary file and is moved into place, including cleaned data,
   quarantine, streamed output, recipes, schemas, generated code and HTML reports.
 - `stream_apply` accepts `overwrite=True` (CLI `--overwrite`), which it previously had no
   way to express.
@@ -577,14 +613,14 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
 - Release workflow (PyPI trusted publishing), Dependabot, CodeQL, issue and pull-request
   templates, a code of conduct, and a citation file.
 
-## [0.2.0] — 2026-07-19
+## [0.2.0] (2026-07-19)
 
-### Added — production-hardening upgrade (multi-sheet, scaling, selection, format-correction, streaming)
+### Added production-hardening upgrade (multi-sheet, scaling, selection, format-correction, streaming)
 
 - **Multi-sheet Excel workbooks**: `clean_workbook` / `apply_workbook` clean every tab
   independently (one recipe + diff per sheet), collected in a `WorkbookResult` with a
   single reviewable `WorkbookRecipe` (`sheets:` block). `read_frame` now *refuses* to
-  silently read only sheet 1 of a multi-sheet workbook — pass `sheet=` or use the
+  silently read only sheet 1 of a multi-sheet workbook. Pass `sheet=` or use the
   workbook API. Write-back preserves untouched sheets but **refuses in-place overwrite
   of the source** (formulas/formatting are lost on pandas re-emit) unless `overwrite=True`.
   The `cleanframe clean/apply` CLI auto-routes a multi-sheet `.xlsx`.
@@ -605,7 +641,7 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
   op-touched columns (peak memory ≈ input, not 2×), a vectorised `.str` fast-path for text ops
   (byte-identical), and deduplicated profiler signal computation.
 
-### Fixed — correctness & robustness (from a full empirical audit)
+### Fixes for correctness & robustness (from a full empirical audit)
 
 - **Silent data loss / lineage**: an emitted derived column that overwrites an existing column
   is now tracked in the diff (was reported as add+remove with the change lost); a value rewrite
@@ -621,7 +657,7 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
   malformed YAML/op params, duplicate/non-string/MultiIndex column names, and a Windows cp1252
   console now raise a clean `CleanFrameError` / render safely instead of a raw traceback.
 - **LLM planner**: any failure (bad JSON, malformed recipe, provider/network error) now falls
-  back to the deterministic rules planner as documented — previously some outputs crashed the
+  back to the deterministic rules planner as documented. Previously some outputs crashed the
   pipeline with an uncaught `KeyError`. Array-form ops are parsed leniently; the `METADATA`
   exposure no longer leaks a raw cell value via a detector message.
 - **Codegen**: generated standalone pandas now reproduces the executor exactly (currency symbols,
@@ -629,7 +665,7 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
   and case-insensitive dedup), rendered from a single source of truth in `cleanframe.ops`.
 - **Schema**: an unknown/typo'd dtype (`"flaot"`) is rejected instead of silently ignored.
 
-### Added — production safety guards for large datasets and untrusted exports
+### Added production safety guards for large datasets and untrusted exports
 
 - Detector scans sample at most 50,000 non-null values per column (`sample_non_null`)
 - Cell-level diffs cap stored detail at 100,000 changes by default (`max_diff_changes`)
@@ -650,7 +686,7 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
 - Quarantine / `save_all` CSV exports go through `write_frame` (same sanitise + encoding path)
 - Pandas 3 compatibility: detectors recognise default ``str`` / ``string`` dtypes (not only ``object``)
 
-## [0.1.0] — 2026-07-11
+## [0.1.0] (2026-07-11)
 
 ### Added
 
@@ -658,7 +694,8 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
   deterministic executor, validation/quarantine, cell-level diff, schema drift, HTML reports,
   codegen, and CLI.
 
-[Unreleased]: https://github.com/inboxpraveen/Cleanframe/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/inboxpraveen/Cleanframe/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.7.0
 [0.6.1]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.6.1
 [0.6.0]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.6.0
 [0.5.1]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.5.1

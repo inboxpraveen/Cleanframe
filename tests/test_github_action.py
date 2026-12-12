@@ -40,6 +40,7 @@ pytestmark = pytest.mark.skipif(
 
 DOCUMENTED_INPUTS = {
     "files", "recipe", "out-dir", "mode", "on-drift", "fail-on-quarantine",
+    "min-rows-out", "max-quarantined", "max-quarantine-rate", "max-parse-losses",
     "cleanframe-version", "python-version", "extra-packages",
 }
 DOCUMENTED_OUTPUTS = {
@@ -477,6 +478,36 @@ def test_run_check_only_leaves_the_workspace_untouched(tmp_path):
     assert sorted(p.relative_to(work) for p in work.rglob("*")) == before
     outputs = _outputs(tmp_path)
     assert outputs["exit-code"] == "0" and outputs["drift"] == "false"
+    results = json.loads(Path(outputs["results-file"]).read_text(encoding="utf-8"))
+    payload = results["files"][0]["payload"]
+    assert payload["dry_run"] and payload["outputs"] == {}
+    assert not list((tmp_path / "_runner_temp").rglob("*.clean.csv"))
+
+
+def test_run_limits_stop_before_publishing_and_report_actual_counts(tmp_path):
+    work = _workspace(tmp_path / "repo")
+    env = _env(tmp_path, CF_FILES="data/jan.csv", CF_RECIPE=RECIPE, CF_OUT_DIR="cleaned",
+               CF_MAX_QUARANTINE_RATE="0.1", CF_MIN_ROWS_OUT="6", CF_MAX_QUARANTINED="1",
+               CF_MAX_PARSE_LOSSES="0")
+    proc = _summary_py(["run"], work, env)
+    assert proc.returncode == 4, _stdout(proc)
+    outputs = _outputs(tmp_path)
+    assert outputs["quarantined"] == "1" and outputs["failed-files"] == "1"
+    results = json.loads(Path(outputs["results-file"]).read_text(encoding="utf-8"))
+    record = results["files"][0]
+    assert record["output"] is None and not (work / "cleaned" / "jan.clean.csv").exists()
+    assert {v["limit"] for v in record["payload"]["violations"]} == {
+        "min_rows_out", "max_quarantine_rate",
+    }
+    assert "Quality gate failed" in _step_summary(tmp_path)
+
+
+def test_action_rejects_bad_limits_before_replay(summary, tmp_path):
+    _, errors = summary.read_run_config({
+        "CF_FILES": "data.csv", "CF_RECIPE": str(EXAMPLES / "customer.recipe.yaml"),
+        "CF_MIN_ROWS_OUT": "0.5", "CF_MAX_PARSE_LOSSES": "-2", "CF_MAX_QUARANTINE_RATE": "NaN",
+    })
+    assert len(errors) == 3
 
 
 def test_workbook_gate_and_drift_from_real_cli_summaries(tmp_path):
@@ -532,6 +563,13 @@ def test_workbook_gate_and_drift_from_real_cli_summaries(tmp_path):
     assert payload["sheet_summaries"]["Orders"]["drift"]["has_drift"]
     assert all(f["sheet"] == "Orders" for f in payload["drift"]["findings"])
 
+    write_book("gated.xlsx", "Orders", drift=True)
+    code, totals, payload, _ = run("gated", CF_ON_DRIFT="warn", CF_MAX_QUARANTINED="0")
+    assert code == 4 and totals["drift"] == "true" and totals["quarantined"] == "1"
+    assert payload["failed_sheet"] == "Orders" and payload["outputs"] == {}
+    assert totals["changed-cells"] == str(orders["changed_cells"])
+    assert all(f["sheet"] == "Orders" for f in payload["drift"]["findings"])
+
 
 def test_run_on_drift_warn_applies_and_strict_still_stops(tmp_path):
     work = _workspace(tmp_path / "repo")
@@ -580,6 +618,15 @@ def test_run_rejects_bad_inputs_before_running_anything(tmp_path):
     for fragment in ("files input is empty", "Recipe not found", "'yolo'", "'ignore'", "'maybe'"):
         assert fragment in markdown, fragment
     assert "::group::cleanframe apply" not in _stdout(proc)
+
+
+def test_action_cannot_replace_another_input_in_the_same_batch(summary, tmp_path):
+    first = tmp_path / "orders.csv"
+    second = tmp_path / "orders.clean.csv"
+    targets = [summary.Target(p.name, str(p)) for p in (first, second)]
+    summary.plan_outputs(targets, str(tmp_path), tmp_path / "scratch")
+    assert targets[0].path is None and "overwrite another input" in targets[0].note
+    assert targets[1].path == str(second)
 
 
 def test_run_refuses_out_dir_collisions_instead_of_overwriting(tmp_path):
