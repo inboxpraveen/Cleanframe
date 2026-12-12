@@ -408,7 +408,7 @@ def _drift_dict(report: DriftReport) -> dict[str, Any]:
     }
 
 
-def _diff_dict(diff: CellDiff) -> dict[str, Any]:
+def _diff_dict(diff: CellDiff, parse_losses: dict[str, int]) -> dict[str, Any]:
     """Diff summary, per-column counts and a column-balanced before/after preview."""
     by_column = diff.changes_by_column()
     # Round-robin across columns so a 1,000-change column cannot crowd out the others.
@@ -432,9 +432,13 @@ def _diff_dict(diff: CellDiff) -> dict[str, Any]:
     renamed, renamed_cut = _capped_map(dict(summary["renamed_columns"]))
     added, removed_cols = list(summary["added_columns"]), list(summary["removed_columns"])
     per_column, per_column_cut = _capped_map(
-        {name: len(changes) for name, changes in by_column.items()}
+        diff.change_counts or {name: len(changes) for name, changes in by_column.items()}
     )
+    losses, losses_cut = _capped_map(parse_losses)
     return {
+        "parse_losses": losses,
+        "parse_losses_truncated": losses_cut,
+        "parse_loss_count": sum(parse_losses.values()),
         "summary": {
             "rows_before": summary["rows_before"],
             "rows_after": summary["rows_after"],
@@ -450,11 +454,9 @@ def _diff_dict(diff: CellDiff) -> dict[str, Any]:
         },
         "removed_rows_by_reason": removed_shown,
         "removed_rows_by_reason_truncated": removed_cut,
-        # Counted from the stored change detail, which the executor caps; when that cap
-        # was hit the per-column numbers are lower bounds (changed_cells stays exact).
         "changes_by_column": per_column,
         "changes_by_column_truncated": per_column_cut,
-        "changes_by_column_exact": not diff.truncated,
+        "changes_by_column_exact": bool(diff.change_counts) or not diff.truncated,
         "preview": [
             {
                 "row_id": c.row_id,
@@ -742,7 +744,7 @@ def _suggest_recipe(
         "read": result.recipe.read or {},
         "notes": list(notes) if isinstance(notes, list) else [str(notes)],
         "quality_before": _quality_dict(result.quality),
-        **_diff_dict(result.diff),
+        **_diff_dict(result.diff, result.parse_losses),
         "quarantine": _quarantine_dict(result.quarantine),
         "needs_review": review[:MAX_REVIEW_ITEMS],
         "needs_review_truncated": len(review) > MAX_REVIEW_ITEMS,
@@ -850,7 +852,7 @@ def _apply_recipe(
         "rows_in": result.diff.n_rows_before,
         "rows_out": int(len(result.dataframe)),
         "rows_quarantined": int(len(result.quarantine)),
-        **_diff_dict(result.diff),
+        **_diff_dict(result.diff, result.parse_losses),
         "quarantine": _quarantine_dict(result.quarantine),
         "quarantine_path": q_written,
         "drift": drift,

@@ -113,20 +113,25 @@ def execute(
         series = work[src]
         if col_recipe.currency:
             check_column_currency(series, col_recipe.currency)
-        na_before = int(series.isna().sum())
         emitted: dict[str, pd.Series] = {}
-        intentional = 0  # cells a to_na op deliberately marked missing
+        # Count a failed cell once even if a later fill masks the loss or the
+        # same cell fails twice. A net change in null count misses both cases.
+        missing = series.isna()
+        lost = None
         for op in col_recipe.ops:
-            na_pre = int(series.isna().sum()) if op.name == "to_na" else 0
             result = apply_column_op(op, series)
             series = result.series
             if series.name != src:
                 series = series.rename(src)  # an op may return a fresh, unnamed Series
+            now_missing = series.isna()
+            new_nulls = now_missing & ~missing
             if op.name == "to_na":
-                made = int(series.isna().sum()) - na_pre
-                intentional += max(made, 0)
+                made = int(new_nulls.sum())
                 if made > 0:
                     log.append(f"{src}: to_na marked {made} value(s) as missing")
+            elif new_nulls.any():
+                lost = new_nulls if lost is None else lost | new_nulls
+            missing = now_missing
             for name, extra in result.emit.items():
                 if name in emitted:
                     raise ExecutionError(
@@ -134,9 +139,8 @@ def execute(
                     )
                 emitted[name] = extra
         work[src] = series
-        na_after = int(series.isna().sum())
-        if na_after - na_before - intentional > 0:
-            nulled[src] = na_after - na_before - intentional
+        if lost is not None:
+            nulled[src] = int(lost.sum())
         for name, extra in emitted.items():
             if name in source_of and source_of[name] is None:
                 # Another op this run already emitted this derived column — two ops
@@ -185,8 +189,9 @@ def execute(
         if clash:
             raise ExecutionError(f"Recipe renames collide on output name(s): {sorted(clash)}")
         work = work.rename(columns=rename_map)
-        for src, dst in rename_map.items():
-            source_of[dst] = source_of.pop(src, src)
+        # pandas renames simultaneously. Updating in place loses the second
+        # source in a swap or a chain such as A -> B -> C.
+        source_of = {rename_map.get(name, name): src for name, src in source_of.items()}
 
     # Post-transform values of rows that later get dropped, so a value rewrite on a
     # row that dedup/validation removes is still tracked in the diff (invariant #5).

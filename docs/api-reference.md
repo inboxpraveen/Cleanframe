@@ -30,12 +30,12 @@ Profile, plan, and clean.
 | `max_decisions` | `int` | `200` | Cap on questions asked |
 | `source` | `str` \| `None` | `None` | Label recorded in the recipe / report for a DataFrame input |
 | `sheet` | `str` \| `int` \| `None` | `None` | Excel sheet name, or 0-based index (file input) |
-| `columns` | `list[str]` \| `None` | `None` | `usecols` filter — keeps file order, not a reorder |
+| `columns` | `list[str]` \| `None` | `None` | `usecols` filter in file order |
 | `nrows` | `int` \| `None` | `None` | Read only the first N data rows (file input) |
-| `skiprows` | `int` \| `list[int]` \| `None` | `None` | Data rows to drop — an int drops the first N and keeps the header, a list names 1-based data rows. Diff `row_id` is slice-relative |
+| `skiprows` | `int` \| `list[int]` \| `None` | `None` | Data rows to drop. An integer drops the first N and keeps the header, a list names 1-based data rows. Diff `row_id` is slice-relative |
 | `header_row` | `int` \| `None` | `None` | 0-based line (CSV) / row (Excel) that holds the column names, for files with title rows above the header. Everything above it is skipped; recorded in the recipe `read:` section |
 | `correct_format` | `bool` | `True` | CSV encoding + delimiter auto-detect, pinned to `read:`; ambiguous delimiter raises (CLI `--no-correct`) |
-| `text` | `bool` | `False` | Read every field verbatim — keeps leading zeros, literal `NA`/`None` text, `1e5` exact |
+| `text` | `bool` | `False` | Read fields as text to keep leading zeros, literal `NA`/`None` text, `1e5` exact |
 | `sep` | `str` \| `None` | `None` | Field delimiter, overriding auto-detection |
 | `encoding` | `str` \| `None` | `None` | File encoding, overriding auto-detection |
 
@@ -52,13 +52,13 @@ result.quarantine
 result.issues
 result.quality
 result.log
-result.code          # CodeArtifact — standalone pandas
+result.code          # CodeArtifact with standalone pandas code
 result.decisions     # DecisionLog when decide= was used: .summary(), .records
 ```
 
 `result.quality` is scored from the detectors alone, so it never depends on a decision backend.
 
-`result.dataframe` is indexed `0..n-1` — the stable positional row ids the diff and quarantine refer to.
+`result.dataframe` retains the original row positions used by the diff and quarantine. Dropped rows can leave gaps.
 
 Useful `options` keys:
 
@@ -102,12 +102,18 @@ Replay without re-planning.
 |-----------|---------|-------|
 | `check_drift` | `True` | Compare fingerprint |
 | `on_drift` | `"error"` | `"error"` \| `"warn"` \| `"ignore"`; anything else raises rather than silently disabling the guard |
+| `gate` | `None` | A [`cf.QualityGate`](production.md#check-a-batch-before-publishing) checked on the completed result |
 | `mode` | `"review"` | `strict` always raises on drift |
 | `source` | `None` | Label for a DataFrame input |
 | `sheet` / `columns` / `nrows` / `skiprows` / `header_row` | `None` | Override the recipe's recorded `read:` selection |
 | `text` / `sep` / `encoding` | `False` / `None` / `None` | Override the recipe's recorded `read:` format |
 
 The recipe's `read:` binding is re-applied when `data` is a path; explicit call arguments win over it.
+
+`result.replay_counts()` returns row totals, exact changes by output column and
+parse losses by source column. Both `clean` and `apply_recipe` expose
+`result.parse_losses` and `result.diff.change_counts`. These counts remain
+available when no cell samples are stored.
 
 The returned frame keeps the surviving rows' positions: rows removed by `dedup` or quarantined by validation leave gaps (e.g. `[0, 1, 3, 4]`), so `result.dataframe.index` is not `0..n-1` after a drop. Call `.reset_index(drop=True)` if you need that. `diff.row_id` and `diff.dropped_rows` refer to these original positions.
 
@@ -117,7 +123,7 @@ Drift also covers **number formats**: if a column the recipe parses with `parse_
 
 ## `cf.suggest_update(data, recipe, *, out=None, **kwargs) → (Recipe, DriftReport)`
 
-Mechanical drift patches (repoint renamed columns, extend date formats). Date formats are learned **only from the values the recipe cannot parse today**, so a value that already parses is never re-read differently; if no known format fits the new values the patch says so instead of guessing. Number-format drift is reported but not auto-patched — set the op's `decimal`/`thousands` yourself. Also takes `source`, `sheet`, `columns`, `nrows`, `skiprows`, `header_row`; the recipe's recorded `read:` binding is re-applied so a workbook or `;`-separated file is read the way it was planned. `out=` writes the patched recipe.
+Mechanical drift patches (repoint renamed columns, extend date formats). Date formats are learned **only from the values the recipe cannot parse today**, so a value that already parses is never re-read differently; if no known format fits the new values the patch says so instead of guessing. Number-format drift is reported but not auto-patched. Set the op's `decimal`/`thousands` yourself. Also takes `source`, `sheet`, `columns`, `nrows`, `skiprows`, `header_row`; the recipe's recorded `read:` binding is re-applied so a workbook or `;`-separated file is read the way it was planned. `out=` writes the patched recipe.
 
 A rename needs one missing source and one unambiguous replacement. The draft
 keeps the original output name and validation rules. Check
@@ -153,12 +159,12 @@ Render a recipe to a standalone pandas module defining `func_name(df)`. Raises w
 
 ## Multi-sheet workbooks
 
-Clean every sheet of an `.xlsx` independently — one `Recipe` + diff per sheet.
+Clean every sheet of an `.xlsx` independently. Each sheet gets a recipe and diff.
 
 | Call | Returns | Notes |
 |------|---------|-------|
 | `cf.clean_workbook(data, *, sheets=None, target_schema=None, schema=None, llm=None, mode="review", options=None, **clean_kwargs)` | `WorkbookResult` | `sheets=` limits which tabs; `**clean_kwargs` forward to `clean` |
-| `cf.apply_workbook(data, recipe, *, mode="review", check_drift=True, on_drift="error")` | `WorkbookResult` | Replay a `WorkbookRecipe` across sheets |
+| `cf.apply_workbook(data, recipe, *, mode="review", check_drift=True, on_drift="error", gate=None)` | `WorkbookResult` | Replay a `WorkbookRecipe` and check limits on each processed sheet |
 | `cf.read_workbook(path, sheets=None)` | `dict[str, DataFrame]` | |
 | `cf.load_recipe(path)` | `Recipe` \| `WorkbookRecipe` | Auto-detects a `sheets:` block |
 
@@ -176,15 +182,15 @@ wb.save_data("out.xlsx")             # every sheet to one .xlsx; refuses to over
 
 `save_data` writes cleaned sheets where cleaned and the untouched originals otherwise, in `sheet_order`.
 
-`WorkbookRecipe` is one reviewable YAML — `version: 2` with a top-level `sheets:` mapping (sheet name -> a normal recipe); exposes `.sheets`, `.save(path)`, `.load(path)`. A per-sheet recipe never carries its own `read.sheet` — the dict key is the sheet.
+`WorkbookRecipe` is a YAML file using `version: 2` with a top-level `sheets:` mapping (sheet name -> a normal recipe); exposes `.sheets`, `.save(path)`, `.load(path)`. A per-sheet recipe never carries its own `read.sheet`. Its mapping key is the sheet name.
 
-A multi-sheet workbook with no sheet selected raises `CleanFrameError` listing the sheet names — `read_frame` / `clean` / `report` / `apply` / `infer_schema` never silently read sheet 1. The CLI auto-routes a multi-sheet `.xlsx` to workbook mode.
+A multi-sheet workbook with no sheet selected raises `CleanFrameError` listing the sheet names when read as a single table. The CLI auto-routes a multi-sheet `.xlsx` to workbook mode.
 
 ---
 
 ## Out-of-core streaming
 
-Replay a **row-independent** recipe over a CSV in chunks — peak memory is bounded by `chunksize`, not file size.
+Replay a **row-independent** recipe over a CSV in chunks. Use `chunksize` to control peak memory.
 
 ```python
 summary = cf.stream_apply(recipe, "big.csv", "clean.csv", chunksize=100_000)
@@ -196,9 +202,14 @@ print(summary.render())
 | Parameter | Default | Notes |
 |-----------|---------|-------|
 | `chunksize` | `100_000` | Peak memory ≈ one chunk |
+| `out_path` | Required | Pass `None` for a dry run. Omit `quarantine_path` in that case |
+| `gate` | `None` | Check a `cf.QualityGate` once across all chunks before publishing either output |
 | `mode` | `"review"` | |
-| `check_drift` / `on_drift` | `True` / `"error"` | Drift checked over every row (first pass) before any output is written |
+| `check_drift` / `on_drift` | `True` / `"error"` | Check drift before output. Number-format detection samples up to 20,000 non-null values per relevant text column |
 | `quarantine_path` | `None` | Where to write quarantined rows; without it they are counted and warned about, not saved |
+
+`summary.replay_counts()` uses the same keys as `CleanResult.replay_counts()`.
+`summary.drift` holds the drift report when checked.
 
 `cf.check_streamable(recipe)` checks whether each step can run independently in chunks.
 It raises `CleanFrameError` for `dedup`, non-constant `fill_na`, casts to `category`,
@@ -289,7 +300,7 @@ The remaining names in `cf.__all__`:
 | `ColumnRecipe` | The plan for one source column: an optional rename plus ordered ops |
 | `ValidationRule` | One post-clean check with a failure policy |
 | `SchemaColumn` | One column of a target schema: name, logical type, constraints |
-| `RulesPlanner` | Deterministic planner — no LLM, no network; the default path |
+| `RulesPlanner` | Default planner. Runs locally without a model |
 | `LLMPlanner` | Planner that asks an LLM for the recipe |
 | `get_client(spec)` | Resolve a `"provider/model"` string to an LLM client |
 | `list_providers()` | Canonical LLM provider names |
@@ -316,10 +327,11 @@ The remaining names in `cf.__all__`:
 | `OpError` | Op params / execution |
 | `ExecutionError` | Strict missing column, rename clash |
 | `ValidationFailure` | `on_fail=error` / strict; carries `.failures` |
+| `QualityGateFailure` | A batch limit failed. Carries `.violations`, `.counts`, `.sheet` and `.sheet_counts` |
 | `DriftError` | Schema drift on apply; carries `.report` |
 | `SchemaError` | Bad schema YAML |
 | `LLMError` | LLM path (may fall back to rules) |
-| `BudgetExceeded` | Subclass of `LLMError` — planning would exceed `max_tokens_budget` |
+| `BudgetExceeded` | Subclass of `LLMError` for a planning request that exceeds `max_tokens_budget` |
 | `OutputError` | An output file could not be written (bad path, permissions, missing engine, or an in-place overwrite without `overwrite=True`) |
 
 ## Warnings

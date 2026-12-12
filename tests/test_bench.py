@@ -27,8 +27,9 @@ from bench.cleanbench.dataset import (  # noqa: E402
     parse_dataset,
 )
 from bench.cleanbench.export import export_items  # noqa: E402
-from bench.cleanbench.harness import run_benchmark, validation_for  # noqa: E402
+from bench.cleanbench.harness import end_to_end, run_benchmark, scope, validation_for  # noqa: E402
 from bench.cleanbench.leaderboard import render  # noqa: E402
+from cleanframe import clean  # noqa: E402
 from cleanframe.decisions import (  # noqa: E402
     CHOICE,
     DISTINCT,
@@ -203,6 +204,32 @@ def test_rules_run_is_deterministic(rules_run):
     # The baseline's misses stay visible: it confirms one-letter look-alike typo merges.
     wrong = {r["subject"] for r in records if r["applied"] and not r["applied_correct"]}
     assert "Adduction -> Abduction" in wrong
+
+
+def test_rules_regression_budget_by_scenario(checked, rules_run):
+    # A win on one file cannot compensate for corrupting a different file.
+    # Keep the existing five misses visible without requiring them to persist.
+    known = {
+        "merge-food-additives": 3,
+        "merge-visa-application-status": 3,
+        "merge-physio-movements": 2,
+        "merge-symptoms-dys": 2,
+        "schema-gst-invoice-amounts": 6,
+    }
+    _, scenarios, check = checked
+    for scenario in scenarios:
+        score = check.reference[scenario.id]
+        assert score["cells_corrupted"] <= known.get(scenario.id, 0), scenario.id
+        if scenario.id in known:
+            # Strict planning declines these ambiguous proposals. Strict
+            # replay alone cannot undo a mapping already saved in a recipe.
+            run = check.runs[scenario.id]
+            strict = clean(run.frame, target_schema=scenario.schema, mode="strict")
+            impact = end_to_end(scenario, run.frame, strict, *scope(run.records))
+            assert impact["cells_corrupted"] == 0, scenario.id
+    assert sum(s["cells_fixed"] for s in check.reference.values()) >= 68
+    totals = rules_run[0]["end_to_end"]
+    assert totals["cells_fixed"] >= 68 and totals["cells_corrupted"] <= sum(known.values())
 
 
 def test_gold_perfect_backend_scores_perfectly():

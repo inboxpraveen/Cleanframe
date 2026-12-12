@@ -505,6 +505,8 @@ def _analyze_file(
     # -- columns --------------------------------------------------------
     diff = result.diff
     by_col_changes = diff.changes_by_column()
+    # A cached browser wheel can predate exact per-column totals.
+    counts = getattr(diff, "change_counts", {})
     renamed = dict(diff.renamed_columns)
     columns = []
     for cp in profile.columns:
@@ -516,7 +518,7 @@ def _analyze_file(
             "nulls": int(cp.null_count),
             "unique": int(cp.unique_count),
             "issues": [r["id"] for r in issue_rows if r["column"] == cp.name],
-            "changed": len(by_col_changes.get(out_name, [])),
+            "changed": counts.get(out_name, len(by_col_changes.get(out_name, []))),
         })
 
     # -- diff -----------------------------------------------------------

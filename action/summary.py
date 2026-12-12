@@ -394,6 +394,7 @@ class RunConfig:
     mode: str
     on_drift: str
     fail_on_quarantine: bool
+    limits: dict[str, str] = field(default_factory=dict)
 
 
 def split_patterns(raw: str) -> list[str]:
@@ -443,9 +444,28 @@ def read_run_config(env: Mapping[str, str]) -> tuple[RunConfig, list[str]]:
     out_dir = env.get("CF_OUT_DIR", "").strip() or None
     if out_dir and os.path.exists(out_dir) and not os.path.isdir(out_dir):
         errors.append(f"out-dir {out_dir} exists and is not a directory.")
+    limits = {}
+    for key, variable in (
+        ("min-rows-out", "CF_MIN_ROWS_OUT"),
+        ("max-quarantined", "CF_MAX_QUARANTINED"),
+        ("max-quarantine-rate", "CF_MAX_QUARANTINE_RATE"),
+        ("max-parse-losses", "CF_MAX_PARSE_LOSSES"),
+    ):
+        raw = env.get(variable, "").strip()
+        if not raw:
+            continue
+        try:
+            valid = 0 <= float(raw) <= 1 if key == "max-quarantine-rate" else int(raw) >= 0
+        except ValueError:
+            valid = False
+        if valid:
+            limits[key] = raw
+        else:
+            expected = "a fraction from 0 to 1" if key == "max-quarantine-rate" else "a nonnegative integer"
+            errors.append(f"{key} must be {expected}, got {raw!r}.")
     config = RunConfig(
         patterns=patterns, recipe=recipe, out_dir=out_dir, mode=mode,
-        on_drift=on_drift, fail_on_quarantine=fail_on_quarantine,
+        on_drift=on_drift, fail_on_quarantine=fail_on_quarantine, limits=limits,
     )
     return config, errors
 
@@ -498,15 +518,24 @@ def plan_outputs(targets: list[Target], out_dir: str | None, scratch: Path) -> N
     """Choose each file's output path; in ``out-dir`` two files may not share one."""
     runnable = [t for t in targets if t.path is not None]
     if out_dir is None:
-        # Check-only run: `apply` always writes, so give each file its own scratch dir.
+        # Older CLI versions need a scratch path for check-only runs.
         for index, target in enumerate(runnable, start=1):
             target.output = scratch / f"{index:04d}" / output_name(target.path or "")
         return
-    claimed: dict[str, list[Target]] = {}
+    # A glob can also match the previous run's cleaned data. Never overwrite
+    # another input before that file gets checked against the recipe.
+    inputs = {Path(t.path).resolve() for t in runnable if t.path is not None}
+    claimed: dict[Path, list[Target]] = {}
     for target in runnable:
         name = output_name(target.path or "")
-        claimed.setdefault(os.path.normcase(name), []).append(target)
         target.output = Path(out_dir) / name
+        destination = target.output.resolve()
+        if destination in inputs:
+            target.note = f"output {target.output} would overwrite another input file."
+            target.path = None
+            target.output = None
+            continue
+        claimed.setdefault(destination, []).append(target)
     for group in claimed.values():
         if len(group) < 2:
             continue
@@ -542,14 +571,19 @@ def parse_payload(stdout: str) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-def replay(cli: Sequence[str], target: Target, config: RunConfig) -> dict:
+def replay(cli: Sequence[str], target: Target, config: RunConfig, *, dry_run: bool) -> dict:
     """Run ``cleanframe apply --json`` on one file and record what happened."""
     assert target.path is not None and target.output is not None
-    target.output.parent.mkdir(parents=True, exist_ok=True)
     argv = [
         *cli, "apply", _cli_arg(target.path), "--recipe", _cli_arg(config.recipe),
-        "--out", str(target.output), "--mode", config.mode, "--json",
+        "--mode", config.mode, "--json",
     ]
+    if dry_run:
+        argv.append("--dry-run")
+    else:
+        target.output.parent.mkdir(parents=True, exist_ok=True)
+        argv.extend(["--out", str(target.output)])
+    argv.extend(f"--{key}={value}" for key, value in config.limits.items())
     if config.on_drift == "warn":
         argv.append("--force")
     record: dict = {
@@ -582,6 +616,8 @@ def replay(cli: Sequence[str], target: Target, config: RunConfig) -> dict:
 
     payload = parse_payload(stdout)
     record.update(exit_code=code, payload=payload)
+    if code != EXIT_OK:
+        record["output"] = None
     if payload is None:
         # Only kept for diagnosis; an ok run's stderr holds sample cell values.
         record.update(stdout=_truncate(stdout, 4000), stderr_tail=_tail(stderr))
@@ -596,6 +632,14 @@ def cmd_run(env: Mapping[str, str]) -> int:
         targets = expand_patterns(config.patterns)
         plan_outputs(targets, config.out_dir, workdir / "outputs")
         cli = cleanframe_command(Path(sys.executable))
+        # An explicit cleanframe-version can predate --dry-run. Never omit
+        # requested limits: an incompatible CLI must fail with a usage error.
+        dry_run = False
+        if config.out_dir is None and any(t.path is not None for t in targets):
+            help_text = subprocess.run(
+                [*cli, "apply", "--help"], stdin=subprocess.DEVNULL, capture_output=True, check=False
+            )
+            dry_run = b"--dry-run" in help_text.stdout
         for target in targets:
             if target.path is None:
                 records.append(
@@ -603,13 +647,14 @@ def cmd_run(env: Mapping[str, str]) -> int:
                      "note": target.note, "output": None}
                 )
             else:
-                records.append(replay(cli, target, config))
+                records.append(replay(cli, target, config, dry_run=dry_run))
     results = {
         "schema": RESULTS_SCHEMA,
         "recipe": config.recipe,
         "mode": config.mode,
         "on_drift": config.on_drift,
         "fail_on_quarantine": config.fail_on_quarantine,
+        "quality_gate": config.limits,
         "out_dir": config.out_dir,
         "errors": errors,
         "files": records,
@@ -664,9 +709,11 @@ def classify(record: Mapping, *, fail_on_quarantine: bool) -> Outcome:
             out.findings = [f for f in drift.get("findings") or [] if isinstance(f, dict)]
         if payload.get("status") == "drift":
             out.has_drift = True
-        out.workbook = isinstance(payload.get("sheets"), list) or any(
+        out.workbook = "failed_sheet" in payload or isinstance(payload.get("sheets"), list) or any(
             "sheet" in finding for finding in out.findings
         )
+        if payload.get("violations"):
+            out.label = "Quality gate failed"
         diff = payload.get("diff")
         changed = diff.get("changed_cells") if isinstance(diff, dict) else None
         out.changed_cells = _as_int(changed if changed is not None else payload.get("changed_cells"))
@@ -716,6 +763,8 @@ def classify(record: Mapping, *, fail_on_quarantine: bool) -> Outcome:
             out.level, out.icon, out.label = "warning", "⚠️", "Applied despite drift"
         else:
             out.level, out.icon, out.label = "passed", "✅", "Passed"
+        return out
+    if code == EXIT_VALIDATION and payload.get("violations"):
         return out
     icon, label = _EXIT_LABELS.get(code, ("❌", "Failed"))
     out.icon, out.label = icon, f"{label} (exit {code})"
@@ -776,7 +825,12 @@ def _fix_hints(outcomes: Sequence[Outcome], recipe: str, has_errors: bool) -> li
             "To report drift without failing, set <code>on-drift: warn</code> "
             "(ignored under <code>mode: strict</code>)."
         )
-    if any(o.failed and o.exit_code == EXIT_VALIDATION for o in outcomes):
+    if any(o.label == "Quality gate failed" for o in outcomes):
+        hints.append(
+            "**Quality gate failed.** Compare the observed counts and limits in "
+            "<code>payload.violations</code>. Check the input and recipe before replaying."
+        )
+    if any(o.exit_code == EXIT_VALIDATION and o.label != "Quality gate failed" for o in outcomes):
         hints.append(
             "❌ **Validation failed** — a check with <code>on_fail: error</code> failed, or "
             "<code>mode: strict</code> met a failing check. Fix the data, or change the "

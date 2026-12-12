@@ -17,13 +17,64 @@ Replay the reviewed draft against a known batch before merging it. A draft
 with `meta.unresolved_drift` still stops on the incoming file. Restore the
 expected input or update the contract and review the new recipe.
 
+## Check a batch before publishing
+
+Run the whole recipe locally without writing cleaned data, a report or a
+quarantine file. This example uses the files in the source checkout.
+
+```bash
+cleanframe apply examples/messy_customers.csv --recipe examples/customer.recipe.yaml --dry-run --min-rows-out 5 --max-quarantined 1 --max-parse-losses 0 --json
+```
+
+The sample produces five clean rows, one quarantined row and zero parse losses.
+Change `--max-quarantined` to `0` to see exit `4` and the observed count in
+`violations`. To publish a real batch, remove `--dry-run`, keep the limits on the
+write command, and choose `--out` and `--quarantine` paths. Replay checks the
+actual batch on every invocation. The preview does not test destination
+permissions or file serialization.
+
+```python
+import cleanframe as cf
+
+gate = cf.QualityGate(min_rows_out=5, max_quarantine_rate=0.20, max_parse_losses=0)
+result = cf.apply_recipe(
+    "examples/messy_customers.csv", "examples/customer.recipe.yaml", gate=gate
+)
+print(result.replay_counts())
+```
+
+Each limit is optional and inclusive. A row failing multiple quarantine checks
+counts once. The rate divides those rows by the input row count and is zero
+for empty input. Set `min_rows_out=1` to reject empty results. A failed gate
+raises `cf.QualityGateFailure`, a subclass of `cf.ValidationFailure` with
+`counts`, `violations` and an optional `sheet`. A caller can also use
+`gate.check(result)` after `cf.clean`. Limits belong to the calling job and
+leave saved recipes and standalone pandas exports unchanged.
+
+`stream_apply(..., gate=gate)` checks totals across all chunks before replacing
+either destination. Use `out_path=None` to skip writing altogether. For
+`apply_workbook(..., gate=gate)`, each processed sheet must pass independently.
+Untouched tabs cannot hide an empty processed sheet. If no recipe sheet matches,
+an enabled limit stops replay even with `--force`. Ordinary validation and
+drift stops still take precedence. See the [GitHub Action](GitHub-Action)
+for the equivalent inputs.
+
+### Review meaning before scheduling
+
+The rules planner can merge distinct words that differ by one letter or pick
+the wrong source for a similarly named field. Review `normalize_values` and
+`rename_to` before committing a recipe. For sensitive data, start with
+`clean(..., mode="strict")` and explicitly declare [schema aliases](Schema-Specification).
+Strict replay still runs the transforms already approved in the YAML.
+Counts alone cannot establish that two labels mean the same thing.
+
 ## Scale & memory
 
 | Concern | Default behaviour | Knob |
 |---------|-------------------|------|
 | Detector scans | Sample first 50k non-null values / column | `DETECTOR_SAMPLE_CAP` in `_util` |
 | Cell diff detail | Store ≤ 100k changes; counts stay exact | `options={"max_diff_changes": N}` or `None` |
-| Executor | Snapshots the op-touched columns for the diff, so the peak is the frame **plus** those columns — about 2.2× the frame when most columns are cleaned (measured: 3M rows, 4.8 GB peak for a 2.1 GB frame); far less when few are touched | Process one file at a time; use `stream_apply` for row-independent recipes; chunk upstream otherwise |
+| Executor | Snapshots the op-touched columns for the diff, so the peak is the frame **plus** those columns, about 2.2× the frame when most columns are cleaned (measured: 3M rows, 4.8 GB peak for a 2.1 GB frame); far less when few are touched | Process one file at a time; use `stream_apply` for row-independent recipes; chunk upstream otherwise |
 | Streaming replay | Peak memory bounded by chunk, not file size | `stream_apply(..., chunksize=N)` / CLI `apply --chunksize N` |
 | Profiling | Pattern sample capped at 5k | Built-in |
 | LLM SAMPLE | Cap 10k before shuffle | Built-in |
@@ -38,19 +89,27 @@ result = cf.clean(df, options={"max_diff_changes": None})
 
 - Prefer Parquet over CSV for multi-million-row files (`pip install "cleanframe-engine[parquet]"`).
 - Profile/report on a sample; apply the committed recipe to the full file.
-- Do not keep `result.diff.changes` in memory longer than needed — use
+- Do not keep `result.diff.changes` in memory longer than needed. Use
   `result.diff.summary()` for metrics.
 
 ### Out-of-core streaming
 
-`stream_apply(recipe, in_path, out_path, chunksize=100_000)` (CLI `apply FILE --recipe R --chunksize N`) replays a recipe over a CSV in chunks — peak memory tracks `chunksize`, not file size (measured: 600k rows × 5 columns at `chunksize=50_000` peaked at ≈ 270 MB RSS, of which ≈ 90 MB is the Python + pandas + CleanFrame baseline; 1M and 3M rows at `chunksize=100_000` peaked at ≈ 530–590 MB, so the bound holds but scales with chunk size **and column count** — re-measure on your own schema). Only **row-independent** recipes stream; global ops (dedup, `fill_na` with mean/median/mode/ffill/bfill, `category`/`datetime`/`date` casts, format-less `parse_date`, the `unique` validator, unknown custom ops) are refused with a named error. `check_streamable(recipe)` is the pre-flight; drift is checked over every row before any output is written.
+Use `stream_apply(recipe, in_path, out_path, chunksize=100_000)` or
+`cleanframe apply FILE --recipe R --chunksize 100000` for large CSV files.
+Peak memory depends on chunk size and column count. With five columns and
+50,000 rows per chunk, a 600,000-row test peaked at about 270 MB. Measure
+your own files before setting a memory budget.
+
+Only row-independent recipes can stream. Run `check_streamable(recipe)` to
+identify steps that need the whole file, such as deduplication, inferred date
+formats, forward fills and uniqueness checks.
 
 Streaming first scans the input, then replays the recipe. Chunked reads must agree on column types, or a
 later chunk can infer a different type from an earlier one and render the same
 value differently (`2` vs `2.0`). The first pass is a bounded-memory scan that
 learns the types a whole-frame read would infer (an integer column with a blank
 anywhere becomes float, text anywhere makes the column text) and checks schema
-and date-format drift across **every** row — so a drifted file, or a blank
+and date-format drift across **every** row, so a drifted file, or a blank
 beyond the first 200 rows, is refused with a `DriftError` exactly as
 `apply_recipe` would, before any output exists. The second pass cleans and
 writes, with those types pinned, so the streamed file is byte-identical to a
@@ -70,12 +129,12 @@ Both cleaned data and quarantine support comma-separated CSV or tab-separated TS
 
 The output file is written to a temporary sibling and moved into place only
 after the whole stream succeeds; a quarantine file is written **only** when you
-pass `quarantine_path` (CLI `--quarantine`) — otherwise quarantined rows are
+pass `quarantine_path` (CLI `--quarantine`). Otherwise quarantined rows are
 counted and a warning says they were not saved, exactly like `apply`.
 
 ### Multi-sheet Excel & format auto-correction
 
-- `cf.clean_workbook(...)` cleans each sheet independently (one Recipe + diff per sheet); `cf.apply_workbook(...)` replays a `WorkbookRecipe` (`version: 2` YAML with a `sheets:` mapping). `read_frame`/`clean`/`apply` on a multi-sheet workbook with no `sheet=` selected raise, listing the tabs — never silently read sheet 1.
+- `cf.clean_workbook(...)` cleans each sheet independently (one Recipe + diff per sheet); `cf.apply_workbook(...)` replays a `WorkbookRecipe` (`version: 2` YAML with a `sheets:` mapping). `read_frame`/`clean`/`apply` on a multi-sheet workbook with no `sheet=` selected raise, listing the available tabs.
 - Read-time format auto-correction is on by default (`correct_format=True`; CLI `--no-correct`): CSV-family encoding (utf-8 → cp1252) and delimiter (`, ; \t |`) are detected, warned, and pinned into the recipe `read:` section for byte-stable replay; an ambiguous delimiter raises, and so does a file whose bytes look like Shift-JIS / GBK / Big5 / EUC-KR / Cyrillic (see [Awkward file shapes](#awkward-file-shapes)).
 
 ## Read-time type inference
@@ -99,9 +158,8 @@ warn naming the affected columns and the value that changed:
   missing value). Pass text=True to read every field verbatim.
 ```
 
-`text=True` (CLI `--text`) reads every field verbatim — no numeric coercion and
-no invented nulls, so leading zeros, literal `NA`/`None` and `1e5` all survive —
-and the choice is recorded as `text: true` in the recipe's `read:` section, so
+`text=True` (CLI `--text`) keeps leading zeros, literal `NA` and `None`, and values such as `1e5` intact.
+The choice is recorded as `text: true` in the recipe's `read:` section, so
 `apply_recipe` replays the same read. **Recommend `--text` for any file with
 identifier-like columns** (ZIP codes, account numbers, phone numbers, SKUs,
 leading-zero part numbers), where a "number" is really a label.
@@ -128,7 +186,7 @@ bytes) is still read as latin-1, with a warning saying so.
 that holds the column names (CSV) or row (Excel); everything above it is skipped and the
 setting is recorded in the recipe's `read:` section, so `apply` replays it. When a header
 looks wrong (an "empty column name" error, or an Excel sheet whose columns are mostly
-`Unnamed: N`) the message suggests a value — it never applies one for you. The suggestion
+`Unnamed: N`) the message suggests a value for you to review. The suggestion
 is the last row of text labels above the first row holding a number or date, so it never
 points at a data row; a header split over two rows (merged cells, pivot output) is named as
 such.
@@ -138,13 +196,12 @@ name the delimiter) is read with that delimiter and the line is skipped; both ar
 the recipe's `read:` section.
 
 **Exports joined together.** Rows that repeat the header row are warned about with the
-`skiprows=[...]` (CLI `--skiprows 81,`) that skips them — they would otherwise be cleaned as
+`skiprows=[...]` (CLI `--skiprows 81,`) that skips them. They would otherwise be cleaned as
 data. **JSON and JSON Lines** preserve quoted identifiers and date strings, numeric
 values, booleans and nulls on read. Use `.jsonl` or `.ndjson` for one record
 per line. JSON Lines saved as `.json` are also recognized on read. A file that is not a
-workbook at all — an HTML table saved as `.xls` (common in bank and ERP exports), a
-password-protected workbook, a zip without workbook parts — says what it is instead of a
-pandas error.
+workbook, such as an HTML table saved as `.xls`, gets a specific error. CleanFrame
+also identifies password-protected workbooks and ZIP files missing workbook parts.
 
 **Things CleanFrame warns about but never changes.** Rows with fewer fields than the header
 (read as empty cells), a last row that is a `Total` / `Subtotal` / `Grand total` footer,
@@ -157,22 +214,28 @@ returning an empty frame. Writing a workbook back keeps hidden sheets hidden.
 
 ## Writing output safely
 
-- Writing output over the input file is **refused** — otherwise the original is
+- Writing output over the input file is **refused** by default because the original would be
   destroyed before anyone can review the diff. `overwrite=True` (CLI
   `--overwrite`) accepts that loss, for a streamed replay as well as for cleaned
   data, quarantine and workbook writes.
-- Every write — cleaned data, quarantine, streamed output, recipe, schema,
-  generated `.py`, HTML report — goes to a temporary sibling file and is moved
-  into place only on success, so a failure part-way through leaves the previous
-  file intact rather than a truncated one.
+- Writers reserve a unique temporary file beside each destination. Each file
+  is replaced atomically. A group of files is not one transaction, so a disk
+  error during publication can leave different outputs from different runs.
+  For a multi-file handoff, publish a separate directory per successful batch.
+- When zero rows are quarantined, an existing quarantine file from a previous
+  batch can remain in place. Use the current run's `outputs` and
+  `rows_quarantined` fields to decide which files to consume.
 - Output paths are validated before any work starts, so a bad path fails
   immediately instead of after a long clean.
 
 ## Values an op could not parse
 
-When an op cannot parse a cell, the cell becomes null. Those nulls are **counted
-per column**, added to `result.log`, and warned about — they are no longer
-silent:
+When a transform turns a present value into a missing one, CleanFrame counts
+the affected cell once in `result.parse_losses` under its source column, even
+if a later `fill_na` replaces the missing value. Intentional `to_na` conversions
+are excluded. `result.diff.change_counts` gives final edit counts by output
+column, including changes beyond the detail cap. A parse loss also appears in
+`result.log` and raises a warning.
 
 ```text
 ⚠ values became missing because an op could not parse them: Phone (1)
@@ -235,7 +298,7 @@ Treat third-party recipe YAML like untrusted config. Review ops (especially
 - Inspect `result.log` for skips, quarantine counts, parse losses, truncated diffs.
 - `recipe.meta["llm_fallback"]` records degraded LLM planning;
   `recipe.meta["llm_blocked_ops"]` records `fill_na` / `drop_columns` stripped from an LLM plan (every mode).
-- `result.quality.score` is a heuristic for reports — not a compliance metric.
+- `result.quality.score` is a reporting heuristic. It cannot establish compliance.
 - Wire `warnings` into your logging framework (filter on `CleanFrameWarning`).
 
 ## CLI exit codes
@@ -249,7 +312,7 @@ Branch on these in a scheduler or CI job rather than parsing stdout:
 | `2` | Usage error (bad or missing arguments) |
 | `3` | Stopped on schema drift |
 | `4` | Validation failed under an erroring policy |
-| `70` | Internal error (a bug — re-run with `--debug` for a traceback) |
+| `70` | Internal error. Re-run with `--debug` for a traceback |
 | `130` | Interrupted |
 
 `suggest` exits `3` for detected drift, including unresolved findings after `--update`.

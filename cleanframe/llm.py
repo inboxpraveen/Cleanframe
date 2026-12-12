@@ -1,18 +1,18 @@
-"""Optional LLM-assisted planning — the plan-writer that never sees your data.
+"""Optional LLM-assisted planning with metadata by default.
 
 The contract, enforced structurally:
 
 1. An :class:`LLMPlanner` builds a prompt from **metadata only** — column names,
    dtypes, semantic types, null/cardinality stats, and *pattern sketches* of values
    (``₹99,99,999``-style), never raw cells — unless the caller explicitly opts into
-   :data:`LLMExposure.SAMPLE` and passes an approved sample.
+   :data:`LLMExposure.SAMPLE`.
 2. The model returns a JSON **recipe**, which is parsed through the *same*
    :class:`~cleanframe.recipe.Recipe` model the rules planner uses. Anything the
    model asks for is therefore just a deterministic plan the executor runs — the
    model has no path to your rows.
-3. A hard :data:`max_tokens_budget` aborts before it gets expensive, and any
-   failure (no key, bad JSON, over budget) falls back to the rules planner so the
-   pipeline never dies because an LLM was flaky.
+3. The optional token budget checks estimates before a call and reported usage
+   afterward. A provider can bill an overshoot. The default fallback uses the
+   rules planner on failure.
 
 Providers are pluggable. An ``LLMClient`` is anything with a ``complete`` method;
 built-in Anthropic/OpenAI adapters import their SDKs lazily, so this module (and
@@ -184,7 +184,7 @@ class AnthropicClient:
                     raise
                 logger.info("llm %s: output cap %d refused, retrying at %d", self.model, max_tokens, lower)
                 max_tokens = lower
-        text = "".join(block.text for block in msg.content if getattr(block, "type", "") == "text")
+        text = "".join(block.text for block in msg.content if block.type == "text")
         stop = getattr(msg, "stop_reason", None)
         response = LLMResponse(
             text,

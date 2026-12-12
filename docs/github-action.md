@@ -6,7 +6,7 @@ drifted from its recipe or a validation fails, and writes a per-file table to th
 summary.
 
 ```yaml
-- uses: inboxpraveen/Cleanframe/action@v0.6.1
+- uses: inboxpraveen/Cleanframe/action@v0.7.0
   with:
     files: data/incoming/*.csv
     recipe: recipes/customer.recipe.yaml
@@ -51,9 +51,17 @@ After it is published to the GitHub Marketplace, the same inputs will also work 
 | Report | Job summary table, an error annotation on each failing file, and the step outputs |
 | Verdict | The step exits with the worst exit code, `0` when every file passed |
 
-The CLI always writes cleaned data, because `apply` has no dry-run mode. With `out-dir`
-the files go to `<out-dir>/<stem>.clean.csv`, or `.clean.xlsx` for Excel inputs.
-Without it they go to a scratch directory that is deleted with the job.
+Without `out-dir` the action uses `apply --dry-run`. Older pinned CLI versions use a
+scratch directory that is deleted with the job. With `out-dir` the files go to
+`<out-dir>/<stem>.clean.csv`, or `.clean.xlsx` for Excel inputs.
+
+The four optional [batch limits](production.md#check-a-batch-before-publishing) require
+version 0.7.0 or later of both the action and CLI. A breach stops publication of that file
+with exit `4`. A CLI that cannot enforce a requested limit returns a usage error.
+For a zero-tolerance check before publishing, set `max-quarantined: "0"`.
+The older `fail-on-quarantine` option evaluates the CLI result after replay,
+so it can fail a job that has already written the cleaned file. An output
+that would replace another matched input is rejected before writing.
 
 ## Inputs
 
@@ -65,6 +73,10 @@ Without it they go to a scratch directory that is deleted with the job.
 | `mode` | `review` | `review`, `auto` or `strict` (see [Modes](cli.md#modes)) |
 | `on-drift` | `error` | `error` stops a drifted file (exit `3`). `warn` passes `--force` and continues to validation in review and auto mode. Successful replay reports the drift. `mode: strict` stops on drift regardless |
 | `fail-on-quarantine` | `false` | `true` fails a file whose rows were quarantined (exit `4`), and fails with exit `1` if the installed CLI omits a usable quarantine count |
+| `min-rows-out` | *(empty)* | Minimum cleaned rows per file or processed sheet |
+| `max-quarantined` | *(empty)* | Maximum distinct rows held per file or processed sheet |
+| `max-quarantine-rate` | *(empty)* | Maximum fraction of input rows held, from 0 to 1 |
+| `max-parse-losses` | *(empty)* | Maximum source cells lost to parse failures, including subsequent fills |
 | `cleanframe-version` | *(empty)* | An exact version (`0.5.0`), a specifier (`>=0.5,<0.6`) or `latest`. Empty matches the action's ref. The minimum is `0.4.0` |
 | `python-version` | `"3.12"` | 3.10 or later. Quote it, because YAML reads `3.10` as `3.1`. Empty uses the runner's `python3`/`python` |
 | `extra-packages` | *(empty)* | Extra pip requirements: `openpyxl` (Excel), `pyarrow` (Parquet), or a [plugin](plugins.md) package |
@@ -106,10 +118,10 @@ among the failed files.
 Recipe recipes/customer.recipe.yaml · mode review · on-drift error · CleanFrame 0.5.0
 
 |    | File             | Result                | Changed cells | Quarantined | Drift findings / details                   |
-| ✅ | data/jan.csv     | Passed                |            18 |           1 | —                                          |
-| 🛑 | data/feb.csv     | Schema drift (exit 3) |             — |           — | • warning Column "Total Amount" is new …   |
+| ✅ | data/jan.csv     | Passed                |            18 |           1 | n/a                                          |
+| 🛑 | data/feb.csv     | Schema drift (exit 3) |             n/a |           n/a | • warning Column "Total Amount" is new …   |
 
-❌ 1 of 2 files failed — worst exit code 3 (schema drift). 18 cells changed · 1 row quarantined.
+❌ 1 of 2 files failed. Worst exit code 3 (schema drift). 18 cells changed · 1 row quarantined.
 How to fix: run cleanframe suggest FILE --recipe recipes/customer.recipe.yaml --update …
 ```
 
@@ -158,7 +170,7 @@ Full YAML for each setup: [`action/README.md`](../action/README.md#recipes).
 
 | `uses:` | `cleanframe-version` empty installs |
 |---------|-------------------------------------|
-| `inboxpraveen/Cleanframe/action@v0.6.1` | CleanFrame **from the same checkout** as the action, so action and library are one release |
+| `inboxpraveen/Cleanframe/action@v0.7.0` | CleanFrame **from the same checkout** as the action, so action and library are one release |
 | `inboxpraveen/cleanframe-action@v1` (Marketplace) | The CleanFrame release pinned by that action release |
 
 For a fully reproducible run, pin a tag or commit SHA in `uses:` and set

@@ -194,6 +194,17 @@ class Recipe:
     #: the read-time format corrector — delimiter/encoding). Present => recipe v2.
     read: dict[str, Any] | None = None
 
+    def __post_init__(self) -> None:
+        # YAML serializes columns as a mapping. Two plans for the same
+        # source would lose one plan on save and undercount parse losses.
+        seen: set[str] = set()
+        for col in self.columns:
+            if col.source in seen:
+                raise RecipeError(
+                    f"Duplicate recipe source {col.source!r}. Combine its operations in one column."
+                )
+            seen.add(col.source)
+
     # -- equality ----------------------------------------------------------
     def __eq__(self, other: object) -> bool:
         """Two recipes are equal when they *serialise* identically.

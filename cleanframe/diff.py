@@ -104,6 +104,8 @@ class CellDiff:
     total_changed_cells: int = 0
     #: Every column with at least one change, including changes beyond the cap.
     changed_column_names: list[str] = field(default_factory=list)
+    #: Exact totals by output column, independent of the stored detail limit.
+    change_counts: dict[str, int] = field(default_factory=dict)
 
     # -- summaries -------------------------------------------------------
     @property
@@ -112,6 +114,8 @@ class CellDiff:
 
     @property
     def changed_columns(self) -> list[str]:
+        if self.changed_column_names:
+            return list(self.changed_column_names)
         seen: list[str] = []
         for c in self.changes:
             if c.column not in seen:
@@ -147,7 +151,7 @@ class CellDiff:
 
     def is_empty(self) -> bool:
         return not (
-            self.changes
+            self.changed_cells
             or self.added_columns
             or self.removed_columns
             or self.renamed_columns
@@ -283,6 +287,7 @@ def compute_diff(
         total += int(len(changed_ids))
         if len(changed_ids) and out_col not in diff.changed_column_names:
             diff.changed_column_names.append(out_col)
+            diff.change_counts[out_col] = len(changed_ids)
 
         # Cap-aware bulk extraction: slice to the remaining budget FIRST, then pull
         # before/after in one vectorised call each (avoids per-cell .loc — ~44x).
@@ -370,17 +375,21 @@ def _render_text(
     if diff.removed_columns:
         lines.append(f"  {red}removed columns:{reset} {', '.join(diff.removed_columns)}")
 
-    for column, changes in diff.changes_by_column().items():
+    by_column = diff.changes_by_column()
+    for column in diff.changed_columns:
+        changes = by_column.get(column, [])
+        count = diff.change_counts.get(column, len(changes))
         lines.append("")
-        lines.append(f"{bold}{column}{reset}  {dim}({len(changes)} changed){reset}")
+        lines.append(f"{bold}{column}{reset}  {dim}({count} changed){reset}")
         for change in changes[:max_per_column]:
             lines.append(
                 f"  row {change.row_id}: "
                 f"{red}- {_fmt(change.before, ascii)}{reset}  "
                 f"{green}+ {_fmt(change.after, ascii)}{reset}"
             )
-        if len(changes) > max_per_column:
-            lines.append(f"  {dim}… and {len(changes) - max_per_column} more{reset}")
+        shown = min(len(changes), max_per_column)
+        if count > shown:
+            lines.append(f"  {dim}… and {count - shown} more{reset}")
 
     if diff.dropped_rows:
         lines.append("")

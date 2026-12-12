@@ -23,11 +23,12 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from ._util import ensure_parent, load_yaml, read_text, write_text
+from ._util import ensure_parent, load_yaml, read_text, temporary_sibling, write_text
 from ._version import __version__
 from .dataio import excel_sheet_names
 from .drift import DriftFinding, DriftReport
 from .errors import CleanFrameError, CleanFrameWarning, DriftError, RecipeError, ValidationFailure
+from .gates import QualityGate, QualityGateFailure
 from .recipe import Recipe
 from .result import CleanResult
 from .types import Mode
@@ -147,10 +148,15 @@ class WorkbookResult:
                 "formatting are lost when pandas re-emits a sheet. Write to a new path, "
                 "or pass overwrite=True if you accept a data-only rewrite."
             )
+        ensure_parent(path)
+        with temporary_sibling(path) as tmp:
+            self._write_sheets(tmp)
+            os.replace(tmp, path)
+        return path
+
+    def _write_sheets(self, tmp: Path) -> None:
         from ._util import sanitize_dataframe_for_spreadsheet
 
-        ensure_parent(path)
-        tmp = path.with_name(path.name + ".cf-tmp")
         used_sheet_names: dict[str, str] = {}
         written: dict[str, str] = {}  # written sheet name -> its original sheet_state
         try:
@@ -177,16 +183,10 @@ class WorkbookResult:
                     for sheet_name, state in written.items():
                         if state != "visible":
                             xl.sheets[sheet_name].sheet_state = state
-            os.replace(tmp, path)
         except ImportError as exc:  # pragma: no cover
-            tmp.unlink(missing_ok=True)
             raise CleanFrameError(
                 "Writing .xlsx requires openpyxl. Try `pip install cleanframe-engine[excel]`."
             ) from exc
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            raise
-        return path
 
     def summary(self) -> str:
         lines = [f"Workbook: {self.source or '<in-memory>'}  ({len(self.sheet_order)} sheet(s))"]
@@ -360,8 +360,9 @@ def apply_workbook(
     mode: Any = "review",
     check_drift: bool = True,
     on_drift: str = "error",
+    gate: QualityGate | None = None,
 ) -> WorkbookResult:
-    """Replay the named sheets and retain other tabs. A missing recipe sheet is drift."""
+    """Replay named sheets, checking an optional gate on each. Retain other tabs."""
     from .api import _check_on_drift, apply_recipe
 
     wr = _resolve_workbook_recipe(recipe)
@@ -412,6 +413,18 @@ def apply_workbook(
         results[name] = result
         if drift is not None and result.drift is not None:
             drift.findings.extend(_sheet_findings(name, result.drift))
+    # Finish the workbook first. An early gate failure must not mask drift
+    # or required-column failures on later sheets, or report partial totals.
+    if gate is not None and gate != QualityGate():
+        if not results:
+            raise ValidationFailure("No matching workbook sheets to check against the quality gate.")
+        for name, result in results.items():
+            try:
+                gate.check(result, sheet=name)
+            except QualityGateFailure as exc:
+                exc.drift = drift
+                exc.sheet_counts = {n: r.replay_counts() for n, r in results.items()}
+                raise
     if drift is not None and drift.has_drift and on_drift == "warn":
         warnings.warn("CleanFrame: " + drift.render(), CleanFrameWarning, stacklevel=2)
     return WorkbookResult(

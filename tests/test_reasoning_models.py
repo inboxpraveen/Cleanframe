@@ -198,7 +198,10 @@ def test_anthropic_adapter_sets_an_explicit_timeout(monkeypatch):
         def _create(self, **kwargs):
             seen["max_tokens"] = kwargs["max_tokens"]
             return types.SimpleNamespace(
-                content=[types.SimpleNamespace(type="text", text="{}")],
+                content=[
+                    types.SimpleNamespace(type="thinking", thinking="private"),
+                    types.SimpleNamespace(type="text", text="{}"),
+                ],
                 usage=types.SimpleNamespace(input_tokens=10, output_tokens=5),
                 stop_reason="max_tokens",
             )
@@ -208,6 +211,7 @@ def test_anthropic_adapter_sets_an_explicit_timeout(monkeypatch):
     module.Timeout = lambda timeout, connect=None: ("timeout", timeout, connect)
     monkeypatch.setitem(sys.modules, "anthropic", module)
     resp = AnthropicClient("claude-sonnet-4-6", api_key="k").complete("s", "u")
+    assert resp.text == "{}"
     assert seen["timeout"][1] == LLM_HTTP_TIMEOUT and seen["max_retries"] == LLM_MAX_RETRIES
     assert seen["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
     assert resp.finish_reason == "length"  # Anthropic's max_tokens stop, normalised

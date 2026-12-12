@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -455,6 +457,21 @@ def load_yaml(text: str, *, error: type = CleanFrameError, what: str = "input"):
         raise error(f"Invalid {what} YAML: {exc}") from exc
 
 
+@contextmanager
+def temporary_sibling(path: Path) -> Iterator[Path]:
+    """Reserve a private staging file on the target filesystem for one writer."""
+    try:
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".cf-", suffix=path.suffix)
+        os.close(fd)
+    except OSError as exc:
+        raise OutputError(f"Could not stage output for {path}: {exc}") from exc
+    tmp = Path(name)
+    try:
+        yield tmp
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def write_text(path: str | Path, text: str) -> Path:
     """Write UTF-8 text with ``\\n`` newlines on every OS (no Windows CRLF translation).
 
@@ -463,12 +480,11 @@ def write_text(path: str | Path, text: str) -> Path:
     and byte-identical YAML stable across platforms.
     """
     path = ensure_parent(path)
-    tmp = path.with_name(path.name + ".cf-tmp")
     try:
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        os.replace(tmp, path)
+        with temporary_sibling(path) as tmp:
+            tmp.write_text(text, encoding="utf-8", newline="\n")
+            os.replace(tmp, path)
     except OSError as exc:
-        tmp.unlink(missing_ok=True)
         raise OutputError(f"Could not write {path}: {exc}") from exc
     return path
 
