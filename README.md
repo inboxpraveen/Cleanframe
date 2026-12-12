@@ -205,12 +205,12 @@ The MCP server lets an agent profile a file, suggest a recipe and check
 for drift. Save the recipe in the repository so another person can review it.
 
 ```bash
-npx skills add inboxpraveen/Cleanframe          # Agent Skill: Claude Code, Codex, Cursor, …
+npx skills add inboxpraveen/Cleanframe          # Install the recipe skill
 pip install "cleanframe-engine[mcp]"            # MCP server: profile, suggest, apply, drift, explain, export
 claude mcp add cleanframe -- cleanframe-mcp
 ```
 
-See [AI agents](https://github.com/inboxpraveen/Cleanframe/blob/main/docs/agents.md) for Claude Desktop, Cursor, VS Code and Codex configs.
+See the [MCP setup guide](https://github.com/inboxpraveen/Cleanframe/blob/main/docs/agents.md) for client configuration.
 Tools: `profile_data`, `suggest_recipe`, `apply_recipe`, `check_drift`, `explain_recipe`, `list_capabilities`,
 `export_code`. There is no LLM inside the server, the input file is never overwritten, and drift stops the replay.
 
