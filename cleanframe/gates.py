@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import Protocol
 
+from .drift import DriftReport
 from .errors import CleanFrameError, ValidationFailure
 
-if TYPE_CHECKING:
-    from .drift import DriftReport
-    from .result import CleanResult
-    from .streaming import StreamSummary
+
+class _ReplayResult(Protocol):
+    """The batch information shared by table and streaming replay."""
+
+    drift: DriftReport | None
+
+    def replay_counts(self) -> dict: ...
 
 
 class QualityGateFailure(ValidationFailure):
@@ -59,7 +63,7 @@ class QualityGate:
         ):
             raise CleanFrameError(f"max_quarantine_rate must be between 0 and 1, got {rate!r}.")
 
-    def check(self, result: CleanResult | StreamSummary, *, sheet: str | None = None) -> None:
+    def check(self, result: _ReplayResult, *, sheet: str | None = None) -> None:
         """Check a result, raising QualityGateFailure with every breached limit."""
         counts = result.replay_counts()
         observed = {

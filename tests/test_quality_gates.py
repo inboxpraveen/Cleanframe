@@ -12,6 +12,13 @@ import cleanframe as cf
 from cleanframe.cli import main
 
 
+def test_gate_type_hints_resolve_for_runtime_introspection():
+    from typing import get_type_hints
+
+    assert "result" in get_type_hints(cf.QualityGate.check)
+    assert "drift" in get_type_hints(cf.QualityGateFailure.__init__)
+
+
 @pytest.fixture
 def batch(tmp_path):
     src = tmp_path / "orders.csv"
