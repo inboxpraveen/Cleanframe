@@ -39,6 +39,14 @@ from ._formats import (
 from ._util import sanitize_dataframe_for_csv
 from .errors import CleanFrameError, OutputError
 
+
+class CannotStream(CleanFrameError):
+    """This input or recipe has no chunk-by-chunk equivalent of a whole-file read.
+
+    A deliberate refusal about the file's shape, not a fault in the data: callers
+    that only need the whole file's types may read it whole instead.
+    """
+
 #: Input formats streamed by :class:`TypedSource`.
 TYPED_STREAM_SUFFIXES = (".parquet", *ARROW_SUFFIXES, *JSON_LINES_SUFFIXES)
 #: Output formats a stream can write (CSV family and JSON Lines may be compressed).
@@ -127,7 +135,7 @@ class TypedSource:
                 f"recipe.read.sheet applies to Excel files only, not {self.suffix}."
             )
         if read.get("header_row") is not None or read.get("blank_lines"):
-            raise CleanFrameError(
+            raise CannotStream(
                 f"header_row= applies to CSV and Excel files only, not {self.suffix}."
             )
         unknown = sorted(k for k, v in read.items() if v is not None and k not in self._READ_KEYS)
@@ -135,12 +143,12 @@ class TypedSource:
             unknown = [k for k in unknown if k != "lines"]
         if unknown or (read.get("encoding") and self.suffix not in JSON_LINES_SUFFIXES):
             extra = unknown or ["encoding"]
-            raise CleanFrameError(
+            raise CannotStream(
                 f"Streaming {self.suffix} files does not support the recipe's read "
                 f"option(s) {extra}. Replay it whole with apply_recipe() (CLI: drop --chunksize)."
             )
         if read.get("lines") is False:
-            raise CleanFrameError(
+            raise CannotStream(
                 "Streaming reads JSON Lines; this recipe reads the file as one JSON document. "
                 "Replay it whole with apply_recipe() (CLI: drop --chunksize)."
             )
@@ -224,7 +232,7 @@ class TypedSource:
             source = pa.memory_map(str(self.path))
             reader = pa.ipc.open_file(source)
         except Exception as exc:  # noqa: BLE001 - IO boundary
-            raise CleanFrameError(
+            raise CannotStream(
                 f"Could not open {self.path.name} as an Arrow IPC (Feather v2) file: {exc}. "
                 "Feather v1 files must be read whole with apply_recipe()."
             ) from exc
@@ -384,7 +392,7 @@ class TypedSource:
             elif seen <= {"bool", "object"}:
                 self._casts[name] = object  # a boolean column with a null somewhere
             else:
-                raise CleanFrameError(
+                raise CannotStream(
                     f"Cannot stream {self.path.name}: column {name!r} reads as "
                     f"{' and '.join(sorted(seen))} in different chunks, so a chunked read "
                     "cannot reproduce the whole-file result. Replay it with apply_recipe()."

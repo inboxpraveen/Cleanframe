@@ -505,6 +505,7 @@ _FITS_PLAN = {"int": {"int"}, "float": {"int", "float"}, "bool": {"bool"}}
 
 def _whole_file_shape(recipe: Recipe, data: Path | pd.DataFrame, sampled: int | None) -> dict:
     """The whole input's types, read as replay reads it: streamed when possible."""
+    from ._stream_io import CannotStream
     from ._util import ensure_string_columns
     from .fingerprint import DEFAULT_SAMPLE_ROWS, fingerprint_dataframe
     from .streaming import value_kinds, whole_file_fingerprint
@@ -513,13 +514,21 @@ def _whole_file_shape(recipe: Recipe, data: Path | pd.DataFrame, sampled: int | 
         df = ensure_string_columns(data)
     else:
         try:
+            # Bounded memory. A fault in the data past the sample (a malformed row,
+            # NUL bytes, a bad encoding) is raised from here, as planning on the
+            # whole file would raise it, without reading the file into memory.
             return whole_file_fingerprint(recipe, data, head_rows=sampled)
-        except DriftError:
-            raise
-        except CleanFrameError:
-            pass  # Excel, a .json array or a read option streaming lacks: read it whole
-        # Errors here (a malformed row past the sample) are the file's own: raise them,
-        # as planning on the whole file would.
+        except CannotStream as exc:
+            # Excel, a .json array, or a shape chunks cannot reproduce: read it whole.
+            from ._formats import EXCEL_SUFFIXES, format_suffix
+
+            if format_suffix(data) not in (*EXCEL_SUFFIXES, ".json"):
+                warnings.warn(
+                    f"CleanFrame: reading all of {Path(data).name} to record its column "
+                    f"types, because a chunked pass cannot ({exc})",
+                    CleanFrameWarning,
+                    stacklevel=4,
+                )
         df, _ = _as_frame(data, None, **(recipe.read or {}))
     fp = fingerprint_dataframe(df, sample_rows=sampled or DEFAULT_SAMPLE_ROWS)
     return {**fp, "kinds": {str(c): sorted(value_kinds(df[c])) for c in df.columns}}

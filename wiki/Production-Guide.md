@@ -102,10 +102,18 @@ Use `stream_apply(recipe, in_path, out_path, chunksize=100_000)` or
 `cleanframe apply FILE --recipe R --chunksize 100000` for large files. Streaming
 reads CSV/TSV, Parquet, Feather/Arrow and JSON Lines (CSV and JSON Lines may be
 compressed) and writes CSV/TSV, JSON Lines, Parquet or Feather, chosen by the output
-file's extension. Parquet and Feather output are written one row group per chunk;
-chunks are staged as Arrow files beside the output so a column that is empty in the
-first chunk still gets the type later chunks give it. Nothing is left behind if the
-run fails or a quality gate stops it.
+file's extension. Parquet and Feather output are staged as compressed Arrow files
+beside the output, so a column that is empty in the first chunk still gets the type
+later chunks give it, and are then written in row groups of about 128,000 rows. CSV
+output with a datetime or timedelta column from Parquet/Feather input is staged too
+(as pickled chunks), because pandas picks the column's text format (bare dates, or
+times with fractional seconds) from all of its values. Staging needs temporary disk
+beside the output of roughly the output's size. Nothing is left behind if the run
+fails or a quality gate stops it.
+
+Measured on 1M rows and 9 columns from Parquet with `chunksize=100000`: Parquet
+output 5.5 s and about 230 MB of added memory; CSV output 7.7 s; CSV output with a
+timestamp column 10.4 s, 240 MB, and about 140 MB of staging on disk.
 
 Peak memory depends on chunk size and column count. With five columns and
 50,000 rows per chunk, a 600,000-row test peaked at about 270 MB. Measure

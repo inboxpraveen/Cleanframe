@@ -40,6 +40,7 @@ from ._formats import (
 )
 from ._stream_io import (
     TYPED_STREAM_SUFFIXES,
+    CannotStream,
     ChunkWriter,
     TypedSource,
     check_stream_output,
@@ -150,13 +151,13 @@ def _merge_dtype(column: str, seen: set[str]) -> str:
     names = {"object" if n in ("str", "string") else n for n in seen}
     unsupported = names - {"int64", "float64", "bool", "object"}
     if unsupported:
-        raise CleanFrameError(
+        raise CannotStream(
             f"Cannot stream: column {column!r} is read as {sorted(unsupported)[0]} in some "
             "chunk, which has no chunk-independent whole-frame equivalent. Run it "
             "whole-frame with apply_recipe()."
         )
     if "bool" in names and len(names) > 1:
-        raise CleanFrameError(
+        raise CannotStream(
             f"Cannot stream: column {column!r} mixes booleans with other values or blanks "
             "across chunks, so a chunked read cannot reproduce the whole-frame result. "
             "Run it whole-frame with apply_recipe()."
@@ -286,7 +287,7 @@ def _scan(
                 seen.setdefault(str(col), set()).add(str(chunk[col].dtype))
                 state = _bool_state(chunk[col])
                 if state == "bigint":
-                    raise CleanFrameError(
+                    raise CannotStream(
                         f"Cannot stream: column {col!r} holds integers too large for 64 bits. "
                         "Chunks cannot pin it to one type that reproduces a whole-file read. "
                         "Replay it whole with apply_recipe() (CLI: drop --chunksize), or plan "
@@ -441,7 +442,7 @@ def _stream_read_kwargs(recipe: Recipe, path: Path) -> dict:
 
     read = dict(recipe.read or {})
     if read.get("sheet") is not None:
-        raise CleanFrameError(
+        raise CannotStream(
             "Streaming does not support Excel sheet selection (recipe.read.sheet). "
             "Use apply_recipe() / cleanframe apply without --chunksize for workbooks."
         )
@@ -636,12 +637,12 @@ def _stream_source(recipe: Recipe, path: Path, chunksize: int) -> _CsvStream | _
     if suffix in TYPED_STREAM_SUFFIXES:
         return _TypedStream(recipe, path, chunksize)
     if suffix in JSON_SUFFIXES:
-        raise CleanFrameError(
+        raise CannotStream(
             f"Streaming reads JSON Lines (.jsonl/.ndjson), not a {suffix} document: a JSON "
             "array must be parsed whole. Replay it with apply_recipe() (CLI: drop "
             "--chunksize), or convert it to .jsonl."
         )
-    raise CleanFrameError(
+    raise CannotStream(
         f"Streaming (--chunksize) reads CSV/TSV, Parquet, Feather/Arrow and JSON Lines "
         f"files, not {suffix or 'this file'}. Use apply_recipe() for Excel workbooks."
     )

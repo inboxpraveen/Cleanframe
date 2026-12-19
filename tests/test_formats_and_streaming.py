@@ -691,3 +691,25 @@ def test_cli_sample_hint_for_a_workbook_does_not_stream(tmp_path):
     assert done.returncode == 0, done.stderr
     assert "cleanframe apply book.xlsx --recipe" in done.stdout
     assert "--chunksize" not in done.stdout
+
+
+def test_sampled_plan_reports_a_bad_row_without_reading_the_whole_file(tmp_path, monkeypatch):
+    src = tmp_path / "wide.csv"
+    src.write_text("id,s\n" + "".join(f"{i},x\n" if i != 250 else f"{i},x,extra\n" for i in range(300)))
+    import cleanframe.api as api
+
+    def whole_read(*args, **kwargs):
+        raise AssertionError("the sampled plan read the whole file into memory")
+
+    real = api._as_frame
+    calls = []
+
+    def guarded(data, source, **kwargs):
+        calls.append(kwargs)
+        if not kwargs.get("nrows"):  # the sample read carries nrows; a whole read does not
+            return whole_read()
+        return real(data, source, **kwargs)
+
+    monkeypatch.setattr(api, "_as_frame", guarded)
+    with pytest.raises(CleanFrameError, match="has 3 fields"):
+        cf.clean(str(src), sample_rows=100)
