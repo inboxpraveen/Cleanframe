@@ -159,7 +159,7 @@ characters of JSON.
   so repeating a call is idempotent. `check_drift` has no `overwrite` and never replaces a
   different file.
 - **Extensions decide formats.** A recipe must be `.yaml`/`.yml`, code must be `.py`, and data
-  must be `.csv`, `.tsv`, `.txt`, `.xlsx`, `.xlsm`, `.parquet` or `.json`. A typo cannot write a
+  must be `.csv`, `.tsv`, `.txt`, `.xlsx`, `.xlsm`, `.parquet`, `.feather`, `.arrow`, `.json`, `.jsonl` or `.ndjson`; CSV and JSON may add `.gz`, `.bz2`, `.xz`, `.zst` or `.zip`. A typo cannot write a
   CSV into a file named `recipe.yaml`.
 - **Writes are atomic.** Each output is written to a temporary file and moved into place.
 - **Drift stops by default.** `on_drift="warn"` or `"ignore"` must be passed explicitly. The

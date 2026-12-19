@@ -86,11 +86,12 @@ def test_streaming_respects_output_and_quarantine_formats(tmp_path):
     original = out.read_bytes()
     with pytest.raises(cf.CleanFrameError, match="different paths"):
         cf.stream_apply(recipe, src, out, quarantine_path=out, overwrite=True)
-    with pytest.raises(cf.CleanFrameError, match="CSV or TSV"):
-        cf.stream_apply(recipe, src, out, quarantine_path=tmp_path / "bad.parquet")
-    with pytest.raises(cf.CleanFrameError, match="CSV or TSV"):
-        cf.stream_apply(recipe, src, tmp_path / "data.parquet")
+    with pytest.raises(cf.CleanFrameError, match="Excel cannot be written in chunks"):
+        cf.stream_apply(recipe, src, out, quarantine_path=tmp_path / "bad.xlsx")
+    with pytest.raises(cf.CleanFrameError, match="json array needs the whole result"):
+        cf.stream_apply(recipe, src, tmp_path / "data.json")
     assert out.read_bytes() == original
+    assert not (tmp_path / "bad.xlsx").exists() and not (tmp_path / "data.json").exists()
 
 
 def test_stream_refuses_chunk_dependent_native_datetime_csv_format():

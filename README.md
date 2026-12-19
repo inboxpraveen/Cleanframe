@@ -34,18 +34,21 @@
 
 ---
 
-CleanFrame reads CSV, Excel, JSON and Parquet files. It can standardize dates,
+CleanFrame reads CSV, Excel, JSON, Parquet and Feather files, including
+compressed `.csv.gz`/`.zip` exports. It can standardize dates,
 parse amounts such as `₹1,20,000`, check email addresses and keep failed rows
 in a separate file with the reason for each failure. You can review the steps
 in a YAML recipe and commit it alongside your import job.
 
-## What's new in 0.7.0
+## What's new in 0.8.0
 
-Preview an import before replacing last month's data. You can set limits on
-the number of rows that must pass, how many can go into quarantine and how
-many values can fail to parse. CleanFrame checks those limits before writing
-the output. The [release notes](https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.7.0)
-cover changes to CSV and recipe validation.
+Clean files too big for memory in the format you already have. Streamed replay
+now reads Parquet, Feather and JSON Lines as well as CSV, and writes any of them.
+Compressed exports such as `orders.csv.gz` or a zipped CSV are read and written by
+name. `clean --sample-rows N` plans a recipe on the first N rows of a large file;
+the recipe then replays every row. Prompts sent to an LLM are 35-60% smaller.
+The [release notes](https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.8.0)
+list three output changes to check before upgrading.
 
 ## Try it on the bundled customer file
 
@@ -167,7 +170,8 @@ A provider may bill a call that exceeds the estimate.
 
 ## Running scheduled imports
 
-- Replay row-independent recipes with `--chunksize 100000` for large CSVs.
+- Replay row-independent recipes with `--chunksize 100000` for large CSV, Parquet,
+  Feather or JSON Lines files. Plan on a sample first with `clean --sample-rows N`.
   A quality gate checks the entire file, including the last chunk.
 - For an Excel workbook, each processed sheet must pass its own checks.
   Keep the original workbook if you need its formatting or formulas.
@@ -188,7 +192,7 @@ Fail a pull request when a data file drifts from its committed recipe:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: inboxpraveen/Cleanframe/action@v0.7.0
+- uses: inboxpraveen/Cleanframe/action@v0.8.0
   with:
     files: data/incoming/*.csv
     recipe: recipes/customer.recipe.yaml
@@ -286,7 +290,7 @@ finds it. See the [plugin guide](https://github.com/inboxpraveen/Cleanframe/wiki
 ```bash
 pip install cleanframe-engine
 pip install "cleanframe-engine[excel]"      # Excel
-pip install "cleanframe-engine[parquet]"    # Parquet
+pip install "cleanframe-engine[parquet]"    # Parquet and Feather
 pip install "cleanframe-engine[llm]"        # Anthropic + OpenAI SDKs
 pip install "cleanframe-engine[mcp]"        # MCP server for AI agents
 pip install "cleanframe-engine[all]"

@@ -308,10 +308,16 @@ def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
     otherwise be written as a live formula in the first row of the export.
     """
     out = df.copy()
-    for col in out.columns:
-        series = out[col]
-        if is_string_like(series):
-            out[col] = series.map(sanitize_csv_value)
+    for i in range(out.shape[1]):
+        series = out.iloc[:, i]
+        if pd.api.types.is_object_dtype(series.dtype):
+            # Keep object dtype: map() would re-infer from the values, turning [1, 2.5]
+            # into floats (1.0) or leaving it object depending on which rows it sees.
+            out.isetitem(i, pd.Series(
+                [sanitize_csv_value(v) for v in series], index=series.index, dtype=object
+            ))
+        elif is_string_like(series):
+            out.isetitem(i, series.map(sanitize_csv_value))
     labels = [sanitize_csv_value(str(c)) for c in out.columns]
     if labels != [str(c) for c in out.columns]:
         out.columns = labels

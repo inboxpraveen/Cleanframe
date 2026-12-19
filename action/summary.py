@@ -63,6 +63,7 @@ ON_DRIFT_CHOICES = ("error", "warn")
 #: Excel inputs are written back as .xlsx: a workbook recipe always emits a
 #: workbook, and pandas can no longer write the legacy .xls format.
 EXCEL_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xls"})
+COMPRESSION_SUFFIXES = frozenset({".gz", ".gzip", ".bz2", ".xz", ".zst", ".zip"})
 DOCS_URL = "https://github.com/inboxpraveen/Cleanframe/blob/main/docs/github-action.md"
 ISSUES_URL = "https://github.com/inboxpraveen/Cleanframe/issues"
 
@@ -510,6 +511,8 @@ def expand_patterns(patterns: Sequence[str]) -> list[Target]:
 
 def output_name(path: str) -> str:
     source = Path(path)
+    if source.suffix.lower() in COMPRESSION_SUFFIXES:  # orders.csv.gz -> orders.clean.csv
+        source = source.with_suffix("")
     suffix = ".clean.xlsx" if source.suffix.lower() in EXCEL_SUFFIXES else ".clean.csv"
     return source.stem + suffix
 

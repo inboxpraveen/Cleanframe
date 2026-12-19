@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 # The PyPI distribution is "cleanframe-engine"; the import package stays "cleanframe".
 name = "cleanframe-engine"
 dynamic = ["version"]
-description = "Clean CSV, Excel, JSON and Parquet files with reusable pandas recipes. Check schema drift and quarantine invalid rows before writing output."
+description = "Clean CSV, Excel, JSON, Parquet and Feather files with reusable pandas recipes. Check schema drift and quarantine invalid rows before writing output."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -60,6 +60,9 @@ dev = [
     "pytest-cov>=4.0",
     "hypothesis>=6.80",
     "openpyxl>=3.0",
+    # Parquet/Feather and .zst paths run in CI too; the minimum-pins job covers their absence.
+    "pyarrow>=12.0",
+    "zstandard>=0.21; python_version < '3.14'",
     "ruff>=0.4",
     "mypy>=1.8",
     "types-PyYAML>=6.0",

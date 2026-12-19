@@ -16,7 +16,9 @@ Cross-platform defaults:
 
 from __future__ import annotations
 
+import contextlib
 import csv as _csv
+import io
 import json
 import os
 import re as _re
@@ -29,6 +31,23 @@ from typing import Any
 
 import pandas as pd
 
+from ._formats import (
+    ARROW_SUFFIXES,
+    COLUMNAR_SUFFIXES,
+    CSV_SUFFIXES,
+    EXCEL_SUFFIXES,
+    JSON_SUFFIXES,
+    READ_FORMATS_TEXT,
+    TYPED_SUFFIXES,
+    check_compression,
+    is_empty,
+    member_name,
+    open_binary,
+    open_binary_write,
+    open_text,
+    pandas_source,
+    split_suffix,
+)
 from ._util import (
     check_output_target,
     is_string_like,
@@ -45,11 +64,10 @@ _CSV_READ_ENCODING = "utf-8-sig"
 _CSV_WRITE_ENCODING = "utf-8"
 
 
-_EXCEL_SUFFIXES = (".xlsx", ".xls", ".xlsm")
-#: Read as delimited text. Anything else is refused rather than parsed as CSV.
-_CSV_SUFFIXES = (".csv", ".txt", ".tsv", ".dat", "")
-_JSON_SUFFIXES = (".json", ".jsonl", ".ndjson")
-_TYPED_SUFFIXES = (".parquet", *_JSON_SUFFIXES)
+_EXCEL_SUFFIXES = EXCEL_SUFFIXES
+_CSV_SUFFIXES = CSV_SUFFIXES
+_JSON_SUFFIXES = JSON_SUFFIXES
+_TYPED_SUFFIXES = TYPED_SUFFIXES
 
 
 def _detail(exc: BaseException) -> str:
@@ -102,7 +120,7 @@ def _header_hint(path: Path, encoding: str, sep: str | None, blank_lines: int) -
     from .readfix import suggest_header_row
 
     try:
-        with open(path, encoding=encoding, newline="") as fh:
+        with open_text(path, encoding) as fh:
             lines = [fh.readline().rstrip("\r\n") for _ in range(60)]
     except (OSError, UnicodeDecodeError, LookupError):
         return ""
@@ -121,7 +139,7 @@ _DELIMITER_NAMES = {";": "semicolon", "\t": "tab", "|": "pipe", ",": "comma"}
 def _delimiter_hint(path: Path, encoding: str, sep: str | None, blank_lines: int) -> str:
     """A hint when the file is consistently split by a delimiter other than ``sep``."""
     try:
-        with open(path, encoding=encoding, newline="") as fh:
+        with open_text(path, encoding) as fh:
             for _ in range(blank_lines):
                 fh.readline()
             lines = [ln for ln in (fh.readline() for _ in range(6)) if ln.strip()]
@@ -157,7 +175,7 @@ def _check_csv_header(path: Path, encoding: str, sep: str | None, blank_lines: i
     if not isinstance(delimiter, str) or len(delimiter) != 1 or delimiter in "\r\n\x00":
         raise CleanFrameError(f"sep must be a single delimiter character, got {sep!r}.")
     try:
-        with open(path, encoding=encoding, newline="") as fh:
+        with open_text(path, encoding) as fh:
             for _ in range(blank_lines):
                 fh.readline()
             line = fh.readline()
@@ -239,7 +257,7 @@ def _refuse_nul_bytes(path: Path, encoding: str) -> None:
     if encoding.lower().replace("_", "-").startswith(("utf-16", "utf-32", "utf16", "utf32")):
         # Check decoded characters, since most ASCII bytes have zero padding.
         try:
-            with path.open(encoding=encoding) as text:
+            with open_text(path, encoding, newline=None) as text:
                 while block := text.read(_NUL_CHUNK):
                     if "\x00" in block:
                         raise CleanFrameError(f"{path.name} contains an embedded NUL character.")
@@ -247,7 +265,7 @@ def _refuse_nul_bytes(path: Path, encoding: str) -> None:
             pass  # pandas reports an invalid encoding or truncated input.
         return
     try:
-        with open(path, "rb") as fh:
+        with open_binary(path) as fh:
             while True:
                 chunk = fh.read(_NUL_CHUNK)
                 if not chunk:
@@ -319,7 +337,7 @@ def _check_row_widths(path: Path, kwargs: dict, *, chunked: bool = False) -> Non
     skipped = set(range(skip) if isinstance(skip, int) else skip)
     limit = kwargs.get("nrows")
     try:
-        with path.open(encoding=kwargs.get("encoding", _CSV_READ_ENCODING), newline="") as handle:
+        with open_text(path, kwargs.get("encoding", _CSV_READ_ENCODING)) as handle:
             records = _width_rows(handle, delimiter)
             width = None
             count = 0
@@ -359,7 +377,7 @@ def _csv_skiprows(path: Path, kwargs: dict, skiprows, offset: int) -> list[int] 
     indices = list(range(offset))
     data_row = 0
     try:
-        with path.open(encoding=kwargs["encoding"], newline="") as handle:
+        with open_text(path, kwargs["encoding"]) as handle:
             records = _width_rows(handle, kwargs.get("sep") or ",")
             for number, row in enumerate(records):
                 if number <= offset or not row:
@@ -383,7 +401,7 @@ def _warn_csv_shape(path: Path, encoding: str, sep: str | None, blank_lines: int
     last: list[str] | None = None
     reached_eof = True
     try:
-        with open(path, encoding=encoding, newline="") as fh:
+        with open_text(path, encoding) as fh:
             reader = _csv.reader(fh, delimiter=sep or ",")
             seen_header = False
             skipped = 0
@@ -773,24 +791,32 @@ def inference_losses(path: str | Path, df: pd.DataFrame, *, limit: int = 200, **
     return compare_for_losses(df, raw)
 
 
-def _read_json_table(path: Path, options: dict) -> pd.DataFrame:
-    """Keep JSON string, numeric, boolean and null tokens distinct at ingestion."""
+def _read_json_table(path: Path, options: dict, *, limit: int | None = None) -> pd.DataFrame:
+    """Keep JSON string, numeric, boolean and null tokens distinct at ingestion.
+
+    ``limit`` stops a JSON Lines read after that many records (sampled planning).
+    """
     options = dict(options)
     encoding = options.pop("encoding", "utf-8-sig")
-    lines = options.pop("lines", True if path.suffix.lower() != ".json" else None)
+    suffix = split_suffix(path)[0]
+    lines = options.pop("lines", True if suffix != ".json" else None)
     if options:
         # Honour explicitly requested pandas orientations, dtypes or parser options.
         options.setdefault("convert_dates", False)
         if options.get("orient") != "table":
             options.setdefault("dtype", False)
         try:
-            return pd.read_json(path, encoding=encoding, lines=bool(lines), **options)
+            with pandas_source(path) as src:
+                return pd.read_json(src, encoding=encoding, lines=bool(lines), **options)
         except ValueError as exc:
             if lines is not None or "trailing data" not in str(exc).lower():
                 raise
-            return pd.read_json(path, encoding=encoding, lines=True, **options)
+            with pandas_source(path) as src:
+                return pd.read_json(src, encoding=encoding, lines=True, **options)
 
-    with path.open(encoding=encoding) as handle:
+    handle = open_text(path, encoding, newline=None)
+    with contextlib.ExitStack() as stack:
+        stack.callback(lambda: handle.close())
         if not lines:
             try:
                 payload = json.load(handle)
@@ -798,9 +824,24 @@ def _read_json_table(path: Path, options: dict) -> pd.DataFrame:
                 if lines is False or exc.msg != "Extra data":
                     raise
                 lines = True
-                handle.seek(0)
+                # Re-open rather than seek: a decompressing stream (.zst) cannot rewind.
+                handle.close()
+                handle = open_text(path, encoding, newline=None)
         if lines:
-            payload = [json.loads(line) for line in handle if line.strip()]
+            payload = []
+            for number, line in enumerate(handle, start=1):
+                if limit is not None and len(payload) >= limit:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    payload.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    raise CleanFrameError(
+                        f"{path.name}: line {number:,} is not valid JSON ({exc.msg} at "
+                        f"column {exc.colno}). Fix or remove that line; JSON Lines files "
+                        "hold one complete object per line."
+                    ) from exc
     if isinstance(payload, dict) and payload and all(
         not isinstance(v, (dict, list)) for v in payload.values()
     ):
@@ -820,6 +861,132 @@ def _read_json_table(path: Path, options: dict) -> pd.DataFrame:
         elif kind in ("integer", "floating", "boolean"):
             frame[name] = col.infer_objects()
     return frame
+
+
+_UNNAMED_INDEX = _re.compile(r"__index_level_\d+__")
+_FIELDS_RE = _re.compile(r"Expected (\d+) fields in line (\d+), saw (\d+)")
+
+
+def _parser_message(path: Path, exc: BaseException) -> str:
+    """A plain-language parse error, naming the line when pandas reports one."""
+    found = _FIELDS_RE.search(str(exc))
+    if found:
+        want, line, saw = (int(g) for g in found.groups())
+        return (
+            f"{path.name}: line {line:,} has {saw} fields but the header has {want}. "
+            "A value probably contains an unquoted delimiter: quote that value, remove "
+            "the extra field, or pass the right sep= (CLI --sep)."
+        )
+    return (
+        f"Could not parse {path.name}: {type(exc).__name__}: {_detail(exc)}. "
+        "Check the delimiter/quoting, that the file matches its extension, and "
+        "that it is not truncated."
+    )
+
+
+def _rows_needed(nrows: int | None, skiprows) -> int | None:
+    """Leading rows that cover ``skiprows`` + ``nrows``, or ``None`` for all of them."""
+    if nrows is None or isinstance(nrows, bool) or not isinstance(nrows, int) or nrows < 0:
+        return None
+    if skiprows is None:
+        return nrows
+    if isinstance(skiprows, int) and not isinstance(skiprows, bool):
+        return nrows + max(skiprows, 0)
+    if isinstance(skiprows, (list, tuple)):
+        return nrows + len(skiprows)
+    return None
+
+
+def _read_columnar_head(path: Path, suffix: str, wanted: list[str] | None, rows: int) -> pd.DataFrame:
+    """The first ``rows`` rows of a Parquet or Arrow file, reading no further."""
+    import pyarrow as pa
+
+    from ._stream_io import arrow_to_pandas, range_indexes, with_range_indexes
+
+    batches: list[Any] = []
+    have = 0
+    if suffix == ".parquet":
+        import pyarrow.parquet as pq
+
+        with pq.ParquetFile(path) as parquet:
+            schema = parquet.schema_arrow
+            for batch in parquet.iter_batches(
+                batch_size=max(1, min(rows, 65_536)), columns=wanted, use_pandas_metadata=True
+            ):
+                batches.append(batch)
+                have += batch.num_rows
+                if have >= rows:
+                    break
+            ranges = range_indexes(schema)
+            if batches:
+                schema = batches[0].schema
+            table = pa.Table.from_batches(batches, schema=schema) if batches else None
+    else:
+        with pa.memory_map(str(path)) as source:
+            try:
+                reader = pa.ipc.open_file(source)
+            except pa.ArrowInvalid:  # Feather v1 has no record batches to read a few of
+                return _read_columnar(path, suffix, wanted, {})
+            ranges = range_indexes(reader.schema)
+            for i in range(reader.num_record_batches):
+                batch = reader.get_batch(i)
+                batches.append(batch.select(wanted) if wanted else batch)
+                have += batch.num_rows
+                if have >= rows:
+                    break
+            table = pa.Table.from_batches(batches) if batches else None
+    if table is None:
+        return _read_columnar(path, suffix, wanted, {})
+    df = with_range_indexes(arrow_to_pandas(table.slice(0, rows)), ranges, 0)
+    return df[wanted] if wanted else df
+
+
+def _check_columnar_columns(path: Path, suffix: str, wanted: list[str] | None) -> None:
+    if not wanted:
+        return
+    available = columnar_column_names(path, suffix)
+    missing = [c for c in wanted if c not in available]
+    if missing:
+        raise CleanFrameError(
+            f"Requested column(s) not found in {path.name}: {missing}. "
+            f"Available: {available}."
+        )
+
+
+def _read_columnar(path: Path, suffix: str, columns, kwargs: dict) -> pd.DataFrame:
+    """Parquet or Arrow IPC (Feather), with a clear error for a missing column."""
+    wanted = list(columns) if columns else None
+    _check_columnar_columns(path, suffix, wanted)
+    from ._stream_io import index_as_columns
+
+    if suffix == ".parquet":
+        df = pd.read_parquet(path, columns=wanted, **kwargs)
+    else:
+        df = pd.read_feather(path, columns=wanted, **kwargs)
+    df = index_as_columns(df)
+    # Requested order, whatever order the engine returns the columns in.
+    return df[wanted] if wanted else df
+
+
+def columnar_column_names(path: Path, suffix: str) -> list[str]:
+    """Column names of a Parquet or Arrow file, read from its schema alone."""
+    import pyarrow as pa
+
+    if suffix == ".parquet":
+        import pyarrow.parquet as pq
+
+        schema = pq.read_schema(path)
+    else:
+        try:
+            with pa.memory_map(str(path)) as source:
+                schema = pa.ipc.open_file(source).schema
+        except pa.ArrowInvalid:  # Feather v1
+            import pyarrow.feather as feather
+
+            schema = feather.read_table(str(path)).schema
+    # A stored named index is read as columns (see index_as_columns); an unnamed one
+    # (``__index_level_0__``) is row numbers and is dropped.
+    return [name for name in schema.names if not _UNNAMED_INDEX.fullmatch(name)]
 
 
 def read_frame(
@@ -882,27 +1049,39 @@ def _read_frame(
     **kwargs,
 ) -> pd.DataFrame:
     path = Path(path)
+    # Planning on a sample: typed formats stop reading after the rows asked for.
+    # Replay never sets it, so an nrows recorded in a recipe still types columns
+    # from the whole file, as streaming does.
+    head_only = bool(kwargs.pop("_head_only", False))
     if not path.exists():
         raise CleanFrameError(f"Input file not found: {path}")
     if not path.is_file():
         raise CleanFrameError(f"Input path is not a file (is it a directory?): {path}")
-    if path.stat().st_size == 0:
+    if columns is not None:
+        duplicated = sorted({str(c) for c in columns if list(columns).count(c) > 1})
+        if duplicated:
+            raise CleanFrameError(f"columns= names {duplicated} more than once. Name each column once.")
+    suffix, compression = split_suffix(path)
+    check_compression(path, suffix, compression)
+    if is_empty(path):
         raise CleanFrameError(f"Input file is empty (no columns to parse): {path}")
-    suffix = path.suffix.lower()
     is_excel = suffix in _EXCEL_SUFFIXES
     if header_row is not None:
         if isinstance(header_row, bool) or not isinstance(header_row, int) or header_row < 0:
             raise CleanFrameError(f"header_row must be 0 or more, got {header_row!r}.")
         if suffix in _TYPED_SUFFIXES:
-            raise CleanFrameError("header_row= applies to CSV and Excel files only.")
+            raise CleanFrameError(
+                f"header_row= applies to CSV and Excel files only, not {suffix}: "
+                f"{suffix} files store column names separately from the rows."
+            )
         blank_lines = header_row  # rows above the header are skipped, like blank lines
     if sheet is not None and not is_excel:
         raise CleanFrameError(f"sheet= is only valid for Excel files, not {suffix or 'this file'}.")
     if not is_excel and suffix not in _CSV_SUFFIXES and suffix not in _TYPED_SUFFIXES:
         raise CleanFrameError(
             f"Unsupported input format {suffix!r} for {path.name}. CleanFrame reads "
-            ".csv/.txt/.tsv/.dat, .xlsx/.xlsm/.xls, .parquet, .json and .jsonl/.ndjson. Convert the file, "
-            "or rename it to the extension matching its contents."
+            f"{READ_FORMATS_TEXT}. Convert the file, or rename it to the extension "
+            "matching its contents."
         )
     try:
         if is_excel:
@@ -968,11 +1147,20 @@ def _read_frame(
                 names = excel_sheet_names(path)
                 _warn_excel_structure(path, [names[sheet] if isinstance(sheet, int) else sheet])
             return df
-        if suffix == ".parquet":
-            df = pd.read_parquet(path, columns=list(columns) if columns else None, **kwargs)
+        if suffix in COLUMNAR_SUFFIXES:
+            needed = _rows_needed(nrows, skiprows) if head_only else None
+            if needed is not None and not kwargs:
+                _check_columnar_columns(path, suffix, list(columns) if columns else None)
+                df = _read_columnar_head(path, suffix, list(columns) if columns else None, needed)
+            else:
+                df = _read_columnar(path, suffix, columns, kwargs)
             return _apply_row_slice(df, nrows, skiprows)
         if suffix in _JSON_SUFFIXES:
-            df = _read_json_table(path, kwargs)
+            needed = _rows_needed(nrows, skiprows) if head_only else None
+            df = _read_json_table(path, kwargs, limit=needed)
+            if needed is not None and columns is not None and any(c not in df.columns for c in columns):
+                # A requested key may first appear past the sample: look at the whole file.
+                df = _read_json_table(path, kwargs)
             if columns is not None:
                 missing = [c for c in columns if c not in df.columns]
                 if missing:
@@ -1001,7 +1189,8 @@ def _read_frame(
             header_kwargs = {
                 k: v for k, v in kwargs.items() if k in ("encoding", "sep", "skiprows", "index_col")
             }
-            available = list(pd.read_csv(path, nrows=0, **header_kwargs).columns)
+            with pandas_source(path) as src:
+                available = list(pd.read_csv(src, nrows=0, **header_kwargs).columns)
             missing = [c for c in columns if c not in available]
             if missing:
                 raise CleanFrameError(
@@ -1020,11 +1209,12 @@ def _read_frame(
                 warnings.filterwarnings(
                     "ignore", message="Length of header or names", category=pd.errors.ParserWarning
                 )
-                df = pd.read_csv(path, **kwargs)
+                with pandas_source(path) as src:
+                    df = pd.read_csv(src, **kwargs)
         except pd.errors.ParserError as exc:
             hint = _header_hint(path, kwargs["encoding"], kwargs.get("sep"), blank_lines)
             if not hint:
-                raise
+                raise CleanFrameError(_parser_message(path, exc)) from exc
             raise CleanFrameError(
                 f"Could not parse {path.name}: {type(exc).__name__}: {_detail(exc)}.{hint}"
             ) from exc
@@ -1035,10 +1225,18 @@ def _read_frame(
         return df
     except ImportError as exc:  # pragma: no cover - optional engine missing
         hint = "Try `pip install cleanframe-engine[excel]` for Excel support."
-        if suffix == ".parquet":
-            hint = "Try `pip install cleanframe-engine[parquet]` (pyarrow) for Parquet support."
+        if suffix in COLUMNAR_SUFFIXES:
+            hint = (
+                "Try `pip install cleanframe-engine[parquet]` (pyarrow) for Parquet, "
+                "Feather and Arrow support."
+            )
         elif suffix == ".xls":
             hint = "Legacy .xls needs xlrd: `pip install xlrd` (.xlsx needs only openpyxl)."
+        if suffix in COLUMNAR_SUFFIXES:  # pandas' own message is a paragraph
+            raise CleanFrameError(
+                f"Reading {suffix} needs pyarrow, which is not installed. "
+                'Run `pip install "cleanframe-engine[parquet]"`.'
+            ) from exc
         raise CleanFrameError(
             f"Reading {suffix} requires an extra engine ({_detail(exc)}). {hint}"
         ) from exc
@@ -1053,11 +1251,7 @@ def _read_frame(
             "recipe's read: section (encoding: cp1252) for replay."
         ) from exc
     except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
-        raise CleanFrameError(
-            f"Could not parse {path.name}: {type(exc).__name__}: {_detail(exc)}. "
-            "Check the delimiter/quoting, that the file matches its extension, and "
-            "that it is not truncated."
-        ) from exc
+        raise CleanFrameError(_parser_message(path, exc)) from exc
     except OSError as exc:
         raise CleanFrameError(f"Could not read {path}: {_detail(exc)}.") from exc
     except Exception as exc:  # noqa: BLE001 - IO boundary: surface any failure cleanly
@@ -1067,13 +1261,41 @@ def _read_frame(
 
 
 def _write_dispatch(
-    df: pd.DataFrame, target: Path, suffix: str, sanitize_csv: bool, kwargs: dict
+    df: pd.DataFrame,
+    target: Path,
+    suffix: str,
+    sanitize_csv: bool,
+    kwargs: dict,
+    *,
+    compression: str | None = None,
+    member: str = "",
 ) -> None:
     if suffix == ".parquet":
         df.to_parquet(target, index=False, **kwargs)
         return
+    if suffix in ARROW_SUFFIXES:
+        df.reset_index(drop=True).to_feather(target, **kwargs)
+        return
+    if compression is not None:
+        # One compressed stream, so the bytes do not depend on a temporary file name.
+        encoding = kwargs.pop("encoding", _CSV_WRITE_ENCODING)
+        with open_binary_write(target, compression, member=member) as raw:
+            text = io.TextIOWrapper(raw, encoding=encoding, newline="")
+            try:
+                _write_text_format(df, text, suffix, sanitize_csv, kwargs)
+                text.flush()
+            finally:
+                text.detach()  # the with-block closes the compressed stream
+        return
+    _write_text_format(df, target, suffix, sanitize_csv, kwargs)
+
+
+def _write_text_format(df: pd.DataFrame, target: Any, suffix: str, sanitize_csv: bool, kwargs: dict) -> None:
+    """CSV/TSV, JSON or Excel to a path or an open binary stream."""
     if suffix in _JSON_SUFFIXES:
         kwargs.setdefault("force_ascii", False)
+        # ISO 8601 text, not epoch milliseconds (pandas 4 makes the same switch).
+        kwargs.setdefault("date_format", "iso")
         kwargs.setdefault("lines", suffix != ".json")
         kwargs.setdefault("indent", None if kwargs["lines"] else 2)
         df.to_json(target, orient="records", **kwargs)
@@ -1084,7 +1306,8 @@ def _write_dispatch(
         out.to_excel(target, index=False, **kwargs)
         return
     out = sanitize_dataframe_for_csv(df) if sanitize_csv else df
-    kwargs.setdefault("encoding", _CSV_WRITE_ENCODING)
+    if isinstance(target, Path):
+        kwargs.setdefault("encoding", _CSV_WRITE_ENCODING)
     kwargs.setdefault("lineterminator", "\n")
     kwargs.setdefault("sep", "\t" if suffix == ".tsv" else ",")
     out.to_csv(target, index=False, **kwargs)
@@ -1118,7 +1341,20 @@ def write_frame(
     if not isinstance(df, pd.DataFrame):
         raise CleanFrameError(f"write_frame expects a DataFrame, got {type(df).__name__}.")
     path = check_output_target(path, source, overwrite=overwrite)
-    suffix = path.suffix.lower()
+    # From the name alone: an existing archive's contents never choose the output format.
+    suffix, compression = split_suffix(path, probe=False)
+    if compression is not None and suffix not in (*_CSV_SUFFIXES, *_JSON_SUFFIXES):
+        raise OutputError(
+            f"Cannot write {path.name}: {suffix or 'this format'} cannot be wrapped in "
+            f"{compression} compression. Compress CSV or JSON output, or drop the "
+            f"{path.suffix} suffix (Parquet and Feather compress internally)."
+        )
+    if suffix not in (*_CSV_SUFFIXES, *_JSON_SUFFIXES, *_EXCEL_SUFFIXES, *COLUMNAR_SUFFIXES):
+        raise OutputError(
+            f"Cannot write {path.name}: unknown output format {suffix!r}. Use .csv, .tsv, "
+            ".txt, .json, .jsonl, .ndjson, .xlsx, .parquet or .feather (CSV and JSON may "
+            "end in .gz, .bz2, .xz, .zst or .zip)."
+        )
     if suffix == ".xls":
         raise OutputError(
             "Writing legacy .xls is not supported: pandas emits .xlsx bytes, which "
@@ -1126,10 +1362,18 @@ def write_frame(
         )
     try:
         with temporary_sibling(path) as tmp:
-            _write_dispatch(df, tmp, suffix, sanitize_csv, kwargs)
+            _write_dispatch(
+                df, tmp, suffix, sanitize_csv, kwargs,
+                compression=compression, member=member_name(path),
+            )
             os.replace(tmp, path)
     except ImportError as exc:  # pragma: no cover - optional engine missing
-        extra = "parquet" if suffix == ".parquet" else "excel"
+        extra = "parquet" if suffix in COLUMNAR_SUFFIXES else "excel"
+        if suffix in COLUMNAR_SUFFIXES:
+            raise OutputError(
+                f"Writing {suffix} needs pyarrow, which is not installed. "
+                'Run `pip install "cleanframe-engine[parquet]"`.'
+            ) from exc
         raise OutputError(
             f"Writing {suffix} requires an extra engine ({_detail(exc)}). "
             f"Try `pip install cleanframe-engine[{extra}]`."

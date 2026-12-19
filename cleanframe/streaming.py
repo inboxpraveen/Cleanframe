@@ -22,14 +22,30 @@ import logging
 import os
 import re
 import warnings
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from ._util import check_output_target, sanitize_dataframe_for_csv, temporary_sibling
+from ._formats import (
+    CSV_SUFFIXES,
+    JSON_SUFFIXES,
+    check_compression,
+    is_empty,
+    pandas_source,
+    split_suffix,
+)
+from ._stream_io import (
+    TYPED_STREAM_SUFFIXES,
+    ChunkWriter,
+    TypedSource,
+    check_stream_output,
+    open_chunk_writer,
+)
+from ._util import check_output_target, temporary_sibling
 from .dataio import _check_csv_header, _check_row_widths, _refuse_empty_slice, _refuse_nul_bytes
 from .drift import DriftReport
 from .errors import CleanFrameError, CleanFrameWarning, OutputError
@@ -50,7 +66,7 @@ _STREAMABLE_OPS = frozenset(
     }
 )
 _CMP_RE = re.compile(r"^(>=|<=|==|!=|>|<)\s*-?\d+(?:\.\d+)?$")
-_CSV_STREAM_SUFFIXES = {".csv", ".txt", ".tsv", ""}
+_CSV_STREAM_SUFFIXES = set(CSV_SUFFIXES)
 
 
 def is_op_streamable(op) -> bool:
@@ -158,6 +174,34 @@ def _pin_for(merged: str) -> Any:
     return str if merged == "object" else merged
 
 
+#: pandas' default boolean tokens (``read_csv`` true_values / false_values).
+_BOOL_TOKENS = {"True": True, "TRUE": True, "true": True, "False": False, "FALSE": False, "false": False}
+
+
+def _bool_state(series: pd.Series) -> str:
+    """How one chunk of a column reads: ``"blank"``, ``"bool"`` (booleans, maybe with
+    blanks) or ``"other"``."""
+    if series.isna().all():
+        return "blank"
+    if series.dtype == bool:
+        return "bool"
+    if series.dtype == object:
+        inferred = pd.api.types.infer_dtype(series, skipna=True)
+        if inferred == "boolean":
+            return "bool"
+        if inferred in ("integer", "mixed-integer"):
+            return "bigint"  # integers past 64 bits, read as Python ints
+    return "other"
+
+
+def _restore_bools(chunk: pd.DataFrame, columns: frozenset[str]) -> pd.DataFrame:
+    """Turn boolean tokens read as text back into booleans, as a whole-file read does."""
+    for name in columns:
+        if name in chunk.columns:
+            chunk[name] = chunk[name].map(lambda v: _BOOL_TOKENS.get(v, v), na_action="ignore").astype(object)
+    return chunk
+
+
 def _iter_chunks(reader: Any, path: Path, chunksize: int):
     """Yield chunks, turning any pandas read failure into a CleanFrameError."""
     n = 0
@@ -182,9 +226,39 @@ class _Scan:
     #: per parse_date source column: the values its formats did not parse, every chunk
     unparsed: dict
     currencies: dict[str, set[str]]
+    #: Columns of booleans with blanks: a whole-file read holds True/False/NaN objects.
+    bool_objects: frozenset[str] = frozenset()
+    #: Per column, the kinds of non-missing values in the whole file (see value_kinds),
+    #: when asked for; ``None`` when the file's own schema fixes the types.
+    kinds: dict[str, frozenset[str]] | None = None
 
 
-def _scan(recipe: Recipe, in_path: Path, chunksize: int, kwargs: dict, *, formats: bool) -> _Scan:
+def value_kinds(series: pd.Series) -> set[str]:
+    """Kinds of the non-missing values: ``int`` (whole numbers), ``float``, ``bool``, ``text``."""
+    values = series.dropna()
+    if values.empty:
+        return set()
+    dtype = values.dtype
+    if pd.api.types.is_bool_dtype(dtype):
+        return {"bool"}
+    if pd.api.types.is_integer_dtype(dtype):
+        return {"int"}
+    if pd.api.types.is_float_dtype(dtype):
+        return {"int"} if bool((values % 1 == 0).all()) else {"float"}
+    inferred = pd.api.types.infer_dtype(values, skipna=True)
+    if inferred == "boolean":
+        return {"bool"}
+    if inferred == "integer":
+        return {"int"}
+    if inferred in ("floating", "mixed-integer-float"):
+        numbers = pd.to_numeric(values, errors="coerce")
+        return {"int"} if bool((numbers % 1 == 0).all()) else {"float"}
+    return {"text"}
+
+
+def _scan(
+    recipe: Recipe, in_path: Path, chunksize: int, kwargs: dict, *, formats: bool, kinds: bool = False
+) -> _Scan:
     """Pass 1: one bounded-memory read to learn what a whole-frame read would infer.
 
     Streaming used to trust the dtypes recorded in the recipe fingerprint; a later chunk
@@ -192,8 +266,7 @@ def _scan(recipe: Recipe, in_path: Path, chunksize: int, kwargs: dict, *, format
     made the output differ from ``apply_recipe`` (``2`` vs ``2.0``). Scanning first
     fixes both: dtypes are the ones the whole file infers, and drift covers every row.
     """
-    from .drift import UnparsedDates, _date_ops, unparsed_dates
-    from .ops import observed_currencies
+    from .drift import UnparsedDates, _date_ops
 
     seen: dict[str, set[str]] = {}
     rows = 0
@@ -204,25 +277,67 @@ def _scan(recipe: Recipe, in_path: Path, chunksize: int, kwargs: dict, *, format
     scan_kwargs = {k: v for k, v in kwargs.items() if k != "dtype"}
     if kwargs.get("dtype") is str:  # text=True reads everything as text
         scan_kwargs["dtype"] = str
-    try:
-        reader = pd.read_csv(in_path, chunksize=chunksize, **scan_kwargs)
-    except Exception as exc:  # noqa: BLE001
-        raise CleanFrameError(f"Could not open {in_path.name} for streaming: {exc}.") from exc
-    with reader:
-        for chunk in _iter_chunks(reader, in_path, chunksize):
+    states: dict[str, set[str]] = {}
+    found: dict[str, set[str]] = {}
+    with _csv_chunks(in_path, chunksize, scan_kwargs) as chunks:
+        for chunk in chunks:
             rows += len(chunk)
             for col in chunk.columns:
                 seen.setdefault(str(col), set()).add(str(chunk[col].dtype))
-            for src, op in date_ops:
-                if src in chunk.columns:
-                    unparsed.setdefault(str(src), UnparsedDates()).add(unparsed_dates(chunk[src], op))
-            for src, codes in currencies.items():
-                if src in chunk.columns:
-                    codes.update(observed_currencies(chunk[src]))
+                state = _bool_state(chunk[col])
+                if state == "bigint":
+                    raise CleanFrameError(
+                        f"Cannot stream: column {col!r} holds integers too large for 64 bits. "
+                        "Chunks cannot pin it to one type that reproduces a whole-file read. "
+                        "Replay it whole with apply_recipe() (CLI: drop --chunksize), or plan "
+                        "with text=True so every value stays text."
+                    )
+                states.setdefault(str(col), set()).add(state)
+                if kinds:
+                    found.setdefault(str(col), set()).update(value_kinds(chunk[col]))
+            _scan_values(chunk, date_ops, unparsed, currencies)
     if not rows:
         _refuse_empty_slice(in_path, pd.DataFrame(), kwargs.get("nrows"), (recipe.read or {}).get("skiprows"))
-    dtypes = {col: _merge_dtype(col, names) for col, names in seen.items()}
-    return _Scan(dtypes=dtypes, rows=rows, unparsed=unparsed, currencies=currencies)
+    # A boolean column with a blank somewhere is read whole as True/False/NaN objects.
+    # Chunks without the blank read as bool, so read it as text and map the tokens back.
+    bool_objects = frozenset(
+        col for col, found in states.items()
+        if "bool" in found and "other" not in found and seen[col] != {"bool"}
+    )
+    dtypes = {
+        col: "object" if col in bool_objects else _merge_dtype(col, names)
+        for col, names in seen.items()
+    }
+    return _Scan(
+        dtypes=dtypes, rows=rows, unparsed=unparsed, currencies=currencies,
+        bool_objects=bool_objects,
+        kinds={c: frozenset(k) for c, k in found.items()} if kinds else None,
+    )
+
+
+def _scan_values(chunk: pd.DataFrame, date_ops, unparsed: dict, currencies: dict) -> None:
+    """Collect what drift checks need from one chunk: unparsed dates and currencies."""
+    from .drift import UnparsedDates, unparsed_dates
+    from .ops import observed_currencies
+
+    for src, op in date_ops:
+        if src in chunk.columns:
+            unparsed.setdefault(str(src), UnparsedDates()).add(unparsed_dates(chunk[src], op))
+    for src, codes in currencies.items():
+        if src in chunk.columns:
+            codes.update(observed_currencies(chunk[src]))
+
+
+@contextmanager
+def _csv_chunks(path: Path, chunksize: int, kwargs: dict) -> Iterator[Iterator[pd.DataFrame]]:
+    """Chunks of a (possibly compressed) CSV, with read failures as CleanFrameError."""
+    with pandas_source(path) as src:
+        try:
+            reader = pd.read_csv(src, chunksize=chunksize, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            raise CleanFrameError(f"Could not open {path.name} for streaming: {exc}.") from exc
+        with reader:
+            yield _iter_chunks(reader, path, chunksize)
 
 
 def _whole_file_drift(head_report: Any, scan: _Scan, recipe: Recipe, source: str) -> Any:
@@ -296,13 +411,17 @@ def _number_findings(recipe: Recipe, path: Path, scan: _Scan, kwargs: dict, chun
         return []
     columns = list(dict.fromkeys(s.column for s in samples))
     read = {**kwargs, "dtype": str, "usecols": columns}
-    with pd.read_csv(path, chunksize=chunksize, **read) as reader:
-        for chunk in _iter_chunks(reader, path, chunksize):
-            for sample in samples:
-                if sample.remaining:
-                    sample.observe(chunk[sample.column])
-            if not any(sample.remaining for sample in samples):
-                break
+    with _csv_chunks(path, chunksize, read) as chunks:
+        return _observe_numbers(samples, chunks)
+
+
+def _observe_numbers(samples: list, chunks: Iterator[pd.DataFrame]) -> list:
+    for chunk in chunks:
+        for sample in samples:
+            if sample.remaining and sample.column in chunk.columns:
+                sample.observe(chunk[sample.column])
+        if not any(sample.remaining for sample in samples):
+            break
     return [finding for s in samples if (finding := s.finding()) is not None]
 
 
@@ -332,7 +451,7 @@ def _stream_read_kwargs(recipe: Recipe, path: Path) -> dict:
     }
     if read.get("sep") is not None:
         kwargs["sep"] = read["sep"]
-    elif path.suffix.lower() == ".tsv":
+    elif split_suffix(path)[0] == ".tsv":
         kwargs["sep"] = "\t"
     _refuse_nul_bytes(path, kwargs["encoding"])
     offset = _check_csv_header(path, kwargs["encoding"], kwargs.get("sep"), _header_offset(recipe))
@@ -393,6 +512,164 @@ class StreamSummary:
         return base
 
 
+class _CsvStream:
+    """CSV-family input: pandas' chunked reader with whole-file dtypes pinned."""
+
+    def __init__(self, recipe: Recipe, path: Path, chunksize: int) -> None:
+        self.recipe = recipe
+        self.path = path
+        self.chunksize = chunksize
+        self.read_kwargs = _stream_read_kwargs(recipe, path)
+        self.bool_objects: frozenset[str] = frozenset()
+
+    def scan(self, *, formats: bool, kinds: bool = False) -> _Scan:
+        scan = _scan(self.recipe, self.path, self.chunksize, self.read_kwargs, formats=formats, kinds=kinds)
+        if not self.read_kwargs.get("dtype"):
+            self.read_kwargs["dtype"] = {col: _pin_for(m) for col, m in scan.dtypes.items()}
+            self.bool_objects = scan.bool_objects
+        return scan
+
+    def head(self, rows: int) -> pd.DataFrame:
+        kwargs = dict(self.read_kwargs)
+        kwargs["nrows"] = min(rows, self.read_kwargs.get("nrows", rows))
+        with pandas_source(self.path) as src:
+            return _restore_bools(pd.read_csv(src, **kwargs), self.bool_objects)
+
+    def number_findings(self, scan: _Scan) -> list:
+        return _number_findings(self.recipe, self.path, scan, self.read_kwargs, self.chunksize)
+
+    @contextmanager
+    def chunks(self) -> Iterator[Iterator[pd.DataFrame]]:
+        with _csv_chunks(self.path, self.chunksize, self.read_kwargs) as chunks:
+            yield (_restore_bools(chunk, self.bool_objects) for chunk in chunks)
+
+    def empty(self) -> pd.DataFrame:
+        with pandas_source(self.path) as src:
+            frame = pd.read_csv(src, **{**self.read_kwargs, "nrows": 0})
+        return _restore_bools(frame, self.bool_objects)
+
+
+class _TypedStream:
+    """Parquet, Arrow IPC (Feather) or JSON Lines input."""
+
+    def __init__(self, recipe: Recipe, path: Path, chunksize: int) -> None:
+        self.recipe = recipe
+        self.path = path
+        self.chunksize = chunksize
+        self.source = TypedSource(path, recipe.read or {}, chunksize)
+
+    def scan(self, *, formats: bool, kinds: bool = False) -> _Scan:
+        from .drift import _date_ops
+
+        date_ops = list(_date_ops(self.recipe)) if formats else []
+        currencies: dict[str, set[str]] = {
+            c.source: set() for c in self.recipe.columns if formats and c.currency
+        }
+        unparsed: dict = {}
+        rows = 0
+        for chunk in self.source.scan():
+            rows += len(chunk)
+            _scan_values(chunk, date_ops, unparsed, currencies)
+        self.source.check_columns_json()
+        if not rows:
+            _refuse_empty_slice(self.path, pd.DataFrame(), self.source.nrows, self.source.skiprows)
+        return _Scan(
+            dtypes=self.source.dtypes, rows=rows, unparsed=unparsed, currencies=currencies,
+            kinds=self.source.value_kinds if kinds else None,
+        )
+
+    def head(self, rows: int) -> pd.DataFrame:
+        parts, have = [], 0
+        for frame in self.source.frames():
+            parts.append(frame.head(rows - have))
+            have += len(parts[-1])
+            if have >= rows:
+                break
+        return pd.concat(parts, ignore_index=True) if parts else self.source.empty()
+
+    def number_findings(self, scan: _Scan) -> list:
+        from .drift import NumberFormatSample
+
+        samples = [
+            NumberFormatSample(col.source, op.params)
+            for col in self.recipe.columns if scan.dtypes.get(col.source) == "object"
+            for op in col.ops if op.name == "parse_number"
+        ]
+        if not samples:
+            return []
+        return _observe_numbers(samples, self.source.frames())
+
+    @contextmanager
+    def chunks(self) -> Iterator[Iterator[pd.DataFrame]]:
+        yield _guard_chunks(self.source.frames(), self.path, self.chunksize)
+
+    def empty(self) -> pd.DataFrame:
+        return self.source.empty()
+
+
+def _guard_chunks(frames: Iterator[pd.DataFrame], path: Path, chunksize: int) -> Iterator[pd.DataFrame]:
+    """Yield chunks, turning an unexpected reader failure into a CleanFrameError."""
+    n = 0
+    while True:
+        try:
+            frame = next(frames)
+        except StopIteration:
+            return
+        except CleanFrameError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - IO/parse boundary
+            raise CleanFrameError(
+                f"Could not read {path.name} near data row {n * chunksize + 1:,} "
+                f"(chunk {n + 1}): {exc}."
+            ) from exc
+        yield frame
+        n += 1
+
+
+def _stream_source(recipe: Recipe, path: Path, chunksize: int) -> _CsvStream | _TypedStream:
+    suffix, compression = split_suffix(path)
+    check_compression(path, suffix, compression)
+    if path.is_file() and is_empty(path):
+        raise CleanFrameError(f"Input file is empty (no columns to parse): {path}")
+    if suffix in _CSV_STREAM_SUFFIXES:
+        return _CsvStream(recipe, path, chunksize)
+    if suffix in TYPED_STREAM_SUFFIXES:
+        return _TypedStream(recipe, path, chunksize)
+    if suffix in JSON_SUFFIXES:
+        raise CleanFrameError(
+            f"Streaming reads JSON Lines (.jsonl/.ndjson), not a {suffix} document: a JSON "
+            "array must be parsed whole. Replay it with apply_recipe() (CLI: drop "
+            "--chunksize), or convert it to .jsonl."
+        )
+    raise CleanFrameError(
+        f"Streaming (--chunksize) reads CSV/TSV, Parquet, Feather/Arrow and JSON Lines "
+        f"files, not {suffix or 'this file'}. Use apply_recipe() for Excel workbooks."
+    )
+
+
+def whole_file_fingerprint(
+    recipe: Recipe, path: str | Path, *, chunksize: int = 100_000, head_rows: int | None = None
+) -> dict:
+    """Column types, row count and leading-row hash of the whole file, read as replay reads it.
+
+    One bounded-memory pass, the same first pass :func:`stream_apply` makes. Used
+    after planning on a sample so the recipe's fingerprint describes the file, not
+    the sample. ``kinds`` maps each column to the kinds of values it holds (see
+    :func:`value_kinds`), or is ``None`` for Parquet/Feather, whose schema fixes them.
+    Raises :class:`CleanFrameError` for inputs streaming cannot scan.
+    """
+    from .fingerprint import DEFAULT_SAMPLE_ROWS, fingerprint_dataframe
+
+    source = _stream_source(recipe, Path(path), chunksize)
+    scan = source.scan(formats=False, kinds=True)
+    rows = head_rows or DEFAULT_SAMPLE_ROWS
+    head = fingerprint_dataframe(source.head(rows), sample_rows=rows)
+    return {
+        "dtypes": dict(scan.dtypes), "row_count": scan.rows, "hash_sample": head["hash_sample"],
+        "kinds": None if scan.kinds is None else {c: sorted(k) for c, k in scan.kinds.items()},
+    }
+
+
 def stream_apply(
     recipe: Recipe | str | Path | dict,
     in_path: str | Path,
@@ -406,12 +683,17 @@ def stream_apply(
     overwrite: bool = False,
     gate: QualityGate | None = None,
 ) -> StreamSummary:
-    """Replay ``recipe`` over ``in_path`` (CSV) in chunks, writing cleaned CSV to
+    """Replay ``recipe`` over ``in_path`` in chunks, writing the cleaned rows to
     ``out_path`` without ever holding the whole file in memory.
 
+    Input may be CSV/TSV (optionally compressed: ``.gz``, ``.bz2``, ``.xz``, ``.zst``,
+    ``.zip``), Parquet, Feather/Arrow IPC, or JSON Lines (optionally compressed).
+    Output format follows ``out_path``'s extension: CSV/TSV or JSON Lines (either may
+    be compressed), Parquet or Feather.
+
     Refuses (raises) if the recipe contains any non-row-independent op/validation, so
-    the streamed output is byte-identical to a whole-frame replay. The file is read
-    twice: a first bounded-memory pass infers the column types a whole-frame read would
+    the streamed output equals a whole-frame replay. The file is read at least twice:
+    a first bounded-memory pass learns the column types a whole-file read would give
     (so ``2`` renders as ``2.0`` when a blank appears later) and checks drift over every
     row; the second pass cleans and writes. Quarantined rows are written only when
     ``quarantine_path`` is given (otherwise counted and warned about, like ``apply``).
@@ -422,7 +704,8 @@ def stream_apply(
     completes successfully and passes any configured ``gate``. Pass ``out_path=None``
     for a full dry run with no data or quarantine files.
 
-    Like :func:`apply_recipe`, schema drift is checked first (over every row) and, by default, refuses (``on_drift="error"``) so a drifted file is never silently
+    Like :func:`apply_recipe`, schema drift is checked first (over every row) and, by
+    default, refuses (``on_drift="error"``) so a drifted file is never silently
     streamed with a stale recipe.
     """
     if not isinstance(recipe, Recipe):
@@ -451,22 +734,14 @@ def stream_apply(
     if q_path is not None and out_path is not None and q_path.resolve() == out_path.resolve():
         raise CleanFrameError("Cleaned output and quarantine must have different paths.")
     for target in (out_path, q_path):
-        if target is not None and target.suffix.lower() not in _CSV_STREAM_SUFFIXES:
-            raise CleanFrameError(
-                f"Streaming writes CSV or TSV output, not {target.suffix!r}: {target}."
-            )
-    suffix = in_path.suffix.lower()
-    if suffix not in _CSV_STREAM_SUFFIXES:
-        raise CleanFrameError(
-            f"Streaming (--chunksize) only supports CSV-family files, not {suffix or 'this file'}. "
-            "Use apply_recipe() for Excel/Parquet/JSON."
-        )
+        if target is not None:
+            check_stream_output(target)
     mode = Mode.coerce(mode)
     if on_drift not in ("error", "warn", "ignore"):
         raise CleanFrameError(
             f"on_drift must be one of ['error', 'warn', 'ignore'], got {on_drift!r}."
         )
-    read_kwargs = _stream_read_kwargs(recipe, in_path)
+    source = _stream_source(recipe, in_path, chunksize)
     has_fp = bool(recipe.source_fingerprint)
     if check_drift and not has_fp:
         warnings.warn(
@@ -479,9 +754,7 @@ def stream_apply(
 
     # Pass 1: learn the whole-file dtypes and (if checking) drift over EVERY row, before
     # any output exists — so a drifted file leaves nothing behind.
-    scan = _scan(recipe, in_path, chunksize, read_kwargs, formats=do_drift)
-    if not read_kwargs.get("dtype"):
-        read_kwargs["dtype"] = {col: _pin_for(m) for col, m in scan.dtypes.items()}
+    scan = source.scan(formats=do_drift)
 
     drift = None
     if do_drift:
@@ -491,10 +764,10 @@ def stream_apply(
 
         # Fingerprint what will actually be replayed. Inference on the head
         # alone loses leading zeros and misses types inferred from later rows.
-        head_kwargs = dict(read_kwargs)
-        head_kwargs["nrows"] = min(DEFAULT_SAMPLE_ROWS, read_kwargs.get("nrows", DEFAULT_SAMPLE_ROWS))
         try:
-            head = pd.read_csv(in_path, **head_kwargs)
+            head = source.head(DEFAULT_SAMPLE_ROWS)
+        except CleanFrameError:
+            raise
         except Exception as exc:  # noqa: BLE001 - IO boundary
             raise CleanFrameError(
                 f"Could not read {in_path.name} to check for drift: {exc}."
@@ -502,7 +775,7 @@ def stream_apply(
         drift = _whole_file_drift(
             detect_drift(head, recipe, source=str(in_path)), scan, recipe, str(in_path)
         )
-        drift.findings.extend(_number_findings(recipe, in_path, scan, read_kwargs, chunksize))
+        drift.findings.extend(source.number_findings(scan))
         if drift.has_drift and (on_drift == "error" or mode is Mode.STRICT):
             raise DriftError(drift.render(), report=drift)
         if drift.has_drift and on_drift == "warn":
@@ -511,49 +784,54 @@ def stream_apply(
     logger.info("streaming %s -> %s in chunks of %d row(s)", in_path, out_path, chunksize)
     summary = StreamSummary(out_path=out_path, drift=drift)
     chunk_warnings: dict[tuple[type, str], None] = {}
-    try:
-        reader = pd.read_csv(in_path, chunksize=chunksize, **read_kwargs)
-    except Exception as exc:  # noqa: BLE001
-        raise CleanFrameError(f"Could not open {in_path.name} for streaming: {exc}.") from exc
+    writers: list[ChunkWriter] = []
+
+    def _open_writer(stack: ExitStack, final: Path) -> ChunkWriter:
+        staged = stack.enter_context(temporary_sibling(final))
+        writer = open_chunk_writer(staged, final)
+        # Registered after the staging file, so it runs first: handles close before unlink.
+        stack.callback(writer.abort)
+        writers.append(writer)
+        return writer
 
     try:
-        with ExitStack() as staging, reader:
-            tmp_out = staging.enter_context(temporary_sibling(out_path)) if out_path else None
-            q_tmp = None
-            for chunk in _iter_chunks(reader, in_path, chunksize):
-                # Only the totals are needed. Emit repeated warnings once per file.
-                with warnings.catch_warnings(record=True) as caught:
-                    warnings.simplefilter("always")
-                    warnings.filterwarnings("ignore", message="CleanFrame: diff detail truncated")
-                    warnings.filterwarnings("ignore", message="CleanFrame: values became missing")
-                    result = execute(recipe, chunk, mode=mode, max_diff_changes=0)
-                for w in caught:
-                    chunk_warnings.setdefault((w.category, str(w.message)), None)
-                for col, n in result.parse_losses.items():
-                    summary.parse_losses[col] = summary.parse_losses.get(col, 0) + n
-                for col, n in result.diff.change_counts.items():
-                    summary.changes_by_column[col] = summary.changes_by_column.get(col, 0) + n
-                if tmp_out is not None:
-                    _write_chunk(result.dataframe, tmp_out, first=summary.chunks == 0)
-                if result.has_quarantine and q_path is not None:
-                    if q_tmp is None:
-                        q_tmp = staging.enter_context(temporary_sibling(q_path))
-                    _write_chunk(result.quarantine, q_tmp, first=summary.rows_quarantined == 0)
-                summary.rows_in += len(chunk)
-                summary.rows_out += len(result.dataframe)
-                summary.changed_cells += result.diff.changed_cells
-                summary.rows_dropped += len(result.diff.dropped_rows)
-                summary.rows_quarantined += len(result.quarantine)
-                summary.chunks += 1
-                logger.debug("chunk %d done (%d row(s) in so far)", summary.chunks, summary.rows_in)
+        with ExitStack() as staging:
+            out_writer = _open_writer(staging, out_path) if out_path else None
+            q_writer: ChunkWriter | None = None
+            with source.chunks() as chunks:
+                for chunk in chunks:
+                    # Only the totals are needed. Emit repeated warnings once per file.
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        warnings.filterwarnings("ignore", message="CleanFrame: diff detail truncated")
+                        warnings.filterwarnings("ignore", message="CleanFrame: values became missing")
+                        result = execute(recipe, chunk, mode=mode, max_diff_changes=0)
+                    for w in caught:
+                        chunk_warnings.setdefault((w.category, str(w.message)), None)
+                    for col, n in result.parse_losses.items():
+                        summary.parse_losses[col] = summary.parse_losses.get(col, 0) + n
+                    for col, n in result.diff.change_counts.items():
+                        summary.changes_by_column[col] = summary.changes_by_column.get(col, 0) + n
+                    if out_writer is not None:
+                        out_writer.write(result.dataframe)
+                    if result.has_quarantine and q_path is not None:
+                        if q_writer is None:
+                            q_writer = _open_writer(staging, q_path)
+                        q_writer.write(result.quarantine)
+                    summary.rows_in += len(chunk)
+                    summary.rows_out += len(result.dataframe)
+                    summary.changed_cells += result.diff.changed_cells
+                    summary.rows_dropped += len(result.diff.dropped_rows)
+                    summary.rows_quarantined += len(result.quarantine)
+                    summary.chunks += 1
+                    logger.debug("chunk %d done (%d row(s) in so far)", summary.chunks, summary.rows_in)
 
             if not summary.chunks:
                 # nrows=0 can produce no chunks. Still apply renames, drops and
                 # required-column checks to the empty schema.
-                empty = pd.read_csv(in_path, **{**read_kwargs, "nrows": 0})
-                result = execute(recipe, empty, mode=mode, max_diff_changes=0)
-                if tmp_out is not None:
-                    _write_chunk(result.dataframe, tmp_out, first=True)
+                result = execute(recipe, source.empty(), mode=mode, max_diff_changes=0)
+                if out_writer is not None:
+                    out_writer.write(result.dataframe)
 
             if gate is not None:
                 gate.check(summary)
@@ -576,23 +854,17 @@ def stream_apply(
                     stacklevel=2,
                 )
 
-            reader.close()  # Release the input before an explicit in-place write on Windows.
-            if q_tmp is not None and q_path is not None:
-                os.replace(q_tmp, q_path)
+            # Input handles are closed by now, so an explicit in-place write works on Windows.
+            for writer in writers:
+                writer.close()
+            if q_writer is not None and q_path is not None:
+                os.replace(q_writer.path, q_path)
                 summary.quarantine_path = q_path
-            if tmp_out is not None and out_path is not None:
-                os.replace(tmp_out, out_path)
+            if out_writer is not None and out_path is not None:
+                os.replace(out_writer.path, out_path)
     except OSError as exc:
         raise OutputError(f"Could not write streamed output: {exc}.") from exc
     return summary
-
-
-def _write_chunk(frame: pd.DataFrame, path: Path, *, first: bool) -> None:
-    sanitize_dataframe_for_csv(frame).to_csv(
-        path, mode="w" if first else "a", header=first, index=False,
-        encoding="utf-8", lineterminator="\n",
-        sep="\t" if path.suffix.lower() == ".tsv" else ",",
-    )
 
 
 __all__ = [
