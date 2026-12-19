@@ -190,7 +190,13 @@ def _probability(text: str) -> float:
 
 
 def _default_out(file: str, suffix: str) -> Path:
-    return Path(file).with_suffix(suffix)
+    """``orders.csv`` -> ``orders.clean.csv``; a compression suffix is dropped too."""
+    from ._formats import COMPRESSIONS
+
+    path = Path(file)
+    if path.suffix.lower() in COMPRESSIONS:
+        path = path.with_suffix("")
+    return path.with_suffix(suffix)
 
 
 def _add_selection_args(parser: argparse.ArgumentParser, *, sheet: bool = True) -> None:
@@ -445,8 +451,13 @@ def _is_multisheet_workbook(file: str, selection: dict) -> bool:
 
 def _out_dir_targets(args: argparse.Namespace, *, workbook: bool) -> None:
     """Expand --out-dir into the individual artifact paths."""
+    from ._formats import COMPRESSIONS
+
     directory = Path(args.out_dir)
-    stem = Path(args.file).stem
+    path = Path(args.file)
+    if path.suffix.lower() in COMPRESSIONS:  # orders.csv.gz -> orders
+        path = path.with_suffix("")
+    stem = path.stem
     args.recipe = args.recipe or str(directory / f"{stem}.recipe.yaml")
     if workbook:
         # A workbook produces one recipe and one rewritten workbook, nothing else.
@@ -514,6 +525,10 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         _out_dir_targets(args, workbook=workbook)
     args.recipe = args.recipe or str(_default_out(args.file, ".recipe.yaml"))
     if workbook:
+        if args.sample_rows is not None:
+            raise CleanFrameError(
+                "--sample-rows is not supported for multi-sheet workbooks; pass --sheet NAME."
+            )
         return _cmd_clean_workbook(args)
 
     _reserve_outputs(args, "recipe", "out", "code", "report", "quarantine")
@@ -528,6 +543,7 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         decide=args.decide,
         decision_threshold=args.decision_threshold,
         max_decisions=args.max_decisions,
+        sample_rows=args.sample_rows,
         **selection,
         **_read_kwargs(args),
     )
@@ -565,7 +581,39 @@ def _cmd_clean(args: argparse.Namespace) -> int:
             "(pass --quarantine FILE to save them)."
         )
     _print_log(args, result.log)
+    if args.sample_rows is not None:
+        _print_sample_summary(args, result, recipe_out)
     return EXIT_OK
+
+
+def _print_sample_summary(args, result, recipe_out: Path) -> None:  # noqa: ANN001
+    """Say what a sampled plan covers and how to replay the whole file."""
+    from ._formats import CSV_SUFFIXES, format_suffix
+    from ._stream_io import TYPED_STREAM_SUFFIXES
+    from .streaming import check_streamable
+
+    _note(planned_on_rows=len(result.dataframe) + len(result.diff.dropped_rows))
+    nrows = (result.recipe.read or {}).get("nrows")
+    reads = "every row" if nrows is None else f"the first {nrows:,} row(s) (--nrows)"
+    _emit(
+        f"\nPlanned on a sample of the first {args.sample_rows:,} row(s); the outputs above "
+        f"cover that sample. Replay reads {reads}."
+    )
+    for note in result.log:
+        if note.startswith("read-fix: sample: "):
+            _emit(f"  • {note[len('read-fix: sample: '):]}")
+    command = ["cleanframe", "apply", str(args.file), "--recipe", str(recipe_out)]
+    streamable = format_suffix(args.file) in (*CSV_SUFFIXES, *TYPED_STREAM_SUFFIXES)
+    if streamable:
+        try:
+            check_streamable(result.recipe)
+        except CleanFrameError:
+            streamable = False
+    if streamable:
+        command += ["--chunksize", "100000"]
+    # Double quotes only around parts with spaces: they work in sh, cmd and PowerShell alike.
+    shown = [f'"{part}"' if any(ch.isspace() for ch in part) else part for part in command]
+    _emit("Replay it with:\n  " + " ".join(shown))
 
 
 def _print_decisions(log) -> None:  # noqa: ANN001 - decisions.DecisionLog, imported lazily
@@ -974,6 +1022,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="most questions to ask the decision backend (default: 200)",
     )
     p.add_argument("--mode", default="review", choices=["review", "auto", "strict"], help=_MODE_HELP)
+    p.add_argument(
+        "--sample-rows",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="plan on the first N data rows of a large file; unlike --nrows the recipe "
+        "keeps no row limit, so `apply` replays every row (outputs here cover the sample)",
+    )
     p.add_argument(
         "--overwrite",
         action="store_true",

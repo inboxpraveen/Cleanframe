@@ -20,7 +20,7 @@ Package page: [https://pypi.org/project/cleanframe-engine/](https://pypi.org/pro
 Pin a version in a requirements file the usual way:
 
 ```
-cleanframe-engine==0.7.0
+cleanframe-engine==0.8.0
 ```
 
 Check what you got:
@@ -34,7 +34,7 @@ cleanframe --version
 | Extra | Installs | Needed for |
 |-------|----------|------------|
 | `excel` | `openpyxl` | `.xlsx` / `.xlsm` |
-| `parquet` | `pyarrow` | `.parquet` |
+| `parquet` | `pyarrow` | `.parquet`, `.feather` / `.arrow`, and streaming them |
 | `llm` | `anthropic`, `openai` | LLM-assisted planning |
 | `mcp` | `mcp` (2.3+) | The MCP server for AI agents (`cleanframe-mcp`, `cleanframe mcp`) |
 | `detect` | `charset-normalizer` | Wider encoding detection |
@@ -43,6 +43,9 @@ cleanframe --version
 
 Decision models (`decide=`) need no extra: the System One protocol is implemented with the
 standard library.
+
+Compressed CSV and JSON (`.gz`, `.bz2`, `.xz`, `.zip`) need no extra either. `.zst`
+needs `pip install zstandard` before Python 3.14.
 
 ```bash
 pip install "cleanframe-engine[excel,parquet]"

@@ -55,7 +55,7 @@ def _read_binding(sheet, columns, nrows, skiprows, header_row=None) -> dict[str,
 
 def _read_input(
     data, source, *, sheet, columns, nrows, skiprows, correct_format, text=False,
-    sep=None, encoding=None, warn=False, header_row=None,
+    sep=None, encoding=None, warn=False, header_row=None, head_only=False,
 ) -> tuple[pd.DataFrame, str | None, dict[str, Any], list[str]]:
     """Read ``data`` with optional CSV format auto-correction.
 
@@ -85,14 +85,16 @@ def _read_input(
                 )
     # An explicit sep/encoding always wins over what detection guessed.
     fmt_kwargs.update({k: v for k, v in (("sep", sep), ("encoding", encoding)) if v is not None})
+    extra = {"_head_only": True} if head_only and isinstance(data, (str, Path)) else {}
     df, source = _as_frame(
         data, source, sheet=sheet, columns=columns, nrows=nrows, skiprows=skiprows,
-        header_row=header_row, text=text, **fmt_kwargs,
+        header_row=header_row, text=text, **fmt_kwargs, **extra,
     )
     if correct_format and not text and isinstance(data, (str, Path)):
+        from ._formats import format_suffix
         from .dataio import _TYPED_SUFFIXES, inference_losses
 
-        if Path(data).is_file() and Path(data).suffix.lower() not in _TYPED_SUFFIXES:
+        if Path(data).is_file() and format_suffix(data) not in _TYPED_SUFFIXES:
             losses = inference_losses(
                 data, df, sheet=sheet, columns=columns, skiprows=skiprows,
                 header_row=header_row, **fmt_kwargs,
@@ -305,6 +307,7 @@ def clean(
     decide: Any = None,
     decision_threshold: float = 0.9,
     max_decisions: int = 200,
+    sample_rows: int | None = None,
 ) -> CleanResult:
     """Profile, plan, and clean ``data`` — the main entry point.
 
@@ -363,6 +366,17 @@ def clean(
         applies when it is higher). Below it, answers are recorded as suggestions.
     max_decisions:
         Upper bound on questions asked, a cost and latency cap.
+    sample_rows:
+        Plan on the first ``sample_rows`` data rows only, to bound time and memory on
+        a large file. Unlike ``nrows``, the limit is **not** recorded in the recipe,
+        so :func:`apply_recipe` / :func:`stream_apply` replay every row. The returned
+        frame, diff and report cover the sample. One more pass over the whole file
+        (bounded memory for CSV, Parquet, Feather and JSON Lines) records the file's
+        column types and row count, so a blank past the sample that turns integers into
+        floats, or booleans into booleans-with-blanks, is not drift on replay. Anything
+        else past the sample that the sample did not show (text in a number column, a
+        new column, a new date format) raises a :class:`CleanFrameWarning` here and
+        stops replay as drift.
 
     Returns
     -------
@@ -392,10 +406,33 @@ def clean(
         from .decisions import get_decision_client
 
         decision_client = get_decision_client(decide)  # a bad spec fails before any reading
+    read_rows = nrows
+    whole_frame: pd.DataFrame | None = None
+    if sample_rows is not None:
+        if isinstance(sample_rows, bool) or not isinstance(sample_rows, int) or sample_rows < 1:
+            raise CleanFrameError(f"sample_rows must be 1 or more, got {sample_rows!r}.")
+        if isinstance(data, pd.DataFrame):
+            whole_frame = data
+            data = data.head(sample_rows)  # nrows= is refused for in-memory frames
+        else:
+            read_rows = sample_rows if nrows is None else min(nrows, sample_rows)
     df, source, read_binding, read_notes = _read_input(
-        data, source, sheet=sheet, columns=columns, nrows=nrows, skiprows=skiprows,
-        header_row=header_row, correct_format=correct_format, text=text, sep=sep, encoding=encoding, warn=True,
+        data, source, sheet=sheet, columns=columns, nrows=read_rows, skiprows=skiprows,
+        header_row=header_row, correct_format=correct_format, text=text, sep=sep, encoding=encoding,
+        warn=True, head_only=sample_rows is not None,
     )
+    if sample_rows is not None:
+        # The sample bounds planning only: replay must read the rows the caller asked for.
+        if nrows is None:
+            read_binding.pop("nrows", None)
+        else:
+            read_binding["nrows"] = nrows
+        replays = "every row" if nrows is None else f"the first {nrows:,} row(s), as nrows= asks"
+        read_notes = [
+            *read_notes,
+            f"planned on the first {len(df):,} data row(s) (sample_rows={sample_rows:,}); "
+            f"replay reads {replays}",
+        ]
     schema_obj = _resolve_schema(target_schema if target_schema is not None else schema)
     options = _check_options(options)
 
@@ -435,6 +472,10 @@ def clean(
     # Record the read/selection + format binding so `apply` re-reads identically.
     if read_binding:
         recipe.read = {**(recipe.read or {}), **read_binding}
+    if sample_rows is not None:
+        recipe.meta["planned_on_rows"] = int(len(df))
+        whole: Path | pd.DataFrame = whole_frame if whole_frame is not None else Path(data)
+        read_notes = [*read_notes, *_fingerprint_whole_file(recipe, whole)]
 
     from ._util import DEFAULT_MAX_DIFF_CHANGES
 
@@ -455,6 +496,97 @@ def clean(
         decisions=decision_log,
         parse_losses=exec_result.parse_losses,
     )
+
+
+#: Value kinds a column planned as each type may hold past the sample: a blank turns
+#: an integer column into floats, but a 2.5 or a word is something the plan never saw.
+_FITS_PLAN = {"int": {"int"}, "float": {"int", "float"}, "bool": {"bool"}}
+
+
+def _whole_file_shape(recipe: Recipe, data: Path | pd.DataFrame, sampled: int | None) -> dict:
+    """The whole input's types, read as replay reads it: streamed when possible."""
+    from ._stream_io import CannotStream
+    from ._util import ensure_string_columns
+    from .fingerprint import DEFAULT_SAMPLE_ROWS, fingerprint_dataframe
+    from .streaming import value_kinds, whole_file_fingerprint
+
+    if isinstance(data, pd.DataFrame):
+        df = ensure_string_columns(data)
+    else:
+        try:
+            # Bounded memory. A fault in the data past the sample (a malformed row,
+            # NUL bytes, a bad encoding) is raised from here, as planning on the
+            # whole file would raise it, without reading the file into memory.
+            return whole_file_fingerprint(recipe, data, head_rows=sampled)
+        except CannotStream as exc:
+            # Excel, a .json array, or a shape chunks cannot reproduce: read it whole.
+            from ._formats import EXCEL_SUFFIXES, format_suffix
+
+            if format_suffix(data) not in (*EXCEL_SUFFIXES, ".json"):
+                warnings.warn(
+                    f"CleanFrame: reading all of {Path(data).name} to record its column "
+                    f"types, because a chunked pass cannot ({exc})",
+                    CleanFrameWarning,
+                    stacklevel=4,
+                )
+        df, _ = _as_frame(data, None, **(recipe.read or {}))
+    fp = fingerprint_dataframe(df, sample_rows=sampled or DEFAULT_SAMPLE_ROWS)
+    return {**fp, "kinds": {str(c): sorted(value_kinds(df[c])) for c in df.columns}}
+
+
+def _fingerprint_whole_file(recipe: Recipe, path: Path | pd.DataFrame) -> list[str]:
+    """Point a sample-planned recipe's fingerprint at the whole file.
+
+    The sample can miss what only later rows show. A blank that makes an integer
+    column float (or a boolean column hold blanks) is the file's own shape, so the
+    fingerprint takes the whole-file type and replay does not call it drift. Values
+    the sample never showed (text in a number column, a new column) are different:
+    the fingerprint keeps the sample's view, a warning says so now, and replay stops
+    with drift rather than turning those values into blanks.
+    """
+    from ._util import canonicalize_dtype
+
+    fp = recipe.source_fingerprint
+    if not fp:
+        return []
+    whole = _whole_file_shape(recipe, path, int(fp.get("sampled_rows") or 0) or None)
+    notes: list[str] = []
+    unseen: list[str] = []
+    recorded = fp.setdefault("dtypes", {})
+    kinds = whole.get("kinds")
+    for column, now in whole["dtypes"].items():
+        was = recorded.get(column)
+        if was is None:
+            unseen.append(f"column {column!r} first appears past the sample")
+            continue
+        before, after = canonicalize_dtype(was), canonicalize_dtype(now)
+        if before == after:
+            continue
+        held = None if kinds is None else set(kinds.get(column, ()))
+        fits = _FITS_PLAN.get(before)
+        if held is None or (fits is not None and held <= fits):
+            recorded[column] = now
+            notes.append(
+                f"column {column!r} reads as {now} in the whole file ({was} in the sample: "
+                "blanks past the sample); the recipe records the whole-file type"
+            )
+        else:
+            unseen.append(f"column {column!r} reads as {now} in the whole file but {was} in the sample")
+    fp["row_count"] = int(whole["row_count"])
+    if not unseen:
+        fp["hash_sample"] = whole["hash_sample"]
+    else:
+        warnings.warn(
+            "CleanFrame: rows past the sample hold values the sample did not show: "
+            + "; ".join(unseen)
+            + ". The recipe was not planned for them, so replaying it on this file stops "
+            "with drift. Plan on more rows (a larger sample_rows / --sample-rows) or on the "
+            "whole file.",
+            CleanFrameWarning,
+            stacklevel=3,
+        )
+        notes.extend(f"{u}; replay stops with drift" for u in unseen)
+    return [f"sample: {n}" for n in notes]
 
 
 # ---------------------------------------------------------------------------
@@ -631,7 +763,7 @@ def suggest_update(
         # in the full file might always have existed outside the projection.
         # Inspect headers and retain only surviving selections until a caller
         # explicitly identifies the replacement columns.
-        probe = {**effective, "columns": None}
+        probe: dict[str, Any] = {**effective, "columns": None}
         if isinstance(data, pd.DataFrame):
             header, source = _as_frame(data.iloc[:0], source, **probe)
         else:

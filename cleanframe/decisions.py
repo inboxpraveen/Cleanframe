@@ -503,7 +503,7 @@ class LLMDecisionClient:
                 for name, q in questions.items()
             },
         }
-        user = json.dumps(payload, ensure_ascii=False, indent=2)
+        user = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         response = self.client.complete(_LLM_DECISION_PROMPT, user, max_tokens=self.max_output_tokens)
         try:
             check_answer(response, self.max_output_tokens)

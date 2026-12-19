@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ._formats import format_suffix, read_head
 from .errors import CleanFrameError
 
 _CSV_SUFFIXES = (".csv", ".txt", ".tsv")
@@ -149,8 +150,7 @@ def _decode(path: Path, encoding: str | None = None) -> tuple[str, str]:
     huge files. A multi-byte UTF-8 char truncated at the read boundary is not treated
     as a decode failure.
     """
-    with open(path, "rb") as fh:
-        raw = fh.read(_DETECT_BYTES)
+    raw = read_head(path, _DETECT_BYTES)  # corrupt or encrypted archives raise CleanFrameError
     if encoding is not None:
         try:
             return raw.decode(encoding, errors="ignore"), encoding
@@ -329,7 +329,7 @@ def detect_csv_options(
         delimiter = sep
     elif directive is not None:
         delimiter = directive
-    elif path.suffix.lower() == ".tsv":  # tab by definition — don't second-guess it
+    elif format_suffix(path) == ".tsv":  # tab by definition — don't second-guess it
         delimiter = "\t"
     else:
         delimiter = _pick_delimiter(sample)
@@ -361,7 +361,7 @@ def detect_csv_options(
 
 
 def is_csv_family(path: str | Path) -> bool:
-    return Path(path).suffix.lower() in _CSV_SUFFIXES
+    return format_suffix(path) in _CSV_SUFFIXES
 
 
 __all__ = ["ReadReport", "detect_csv_options", "is_csv_family", "suggest_header_row",

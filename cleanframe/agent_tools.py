@@ -98,7 +98,10 @@ HIDE_VALUES_ENV = "CLEANFRAME_AGENT_HIDE_VALUES"
 _HIDDEN = "<hidden>"
 
 #: File types ``apply_recipe`` may write (CleanFrame's writer dispatches on the suffix).
-DATA_SUFFIXES = (".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".parquet", ".json", ".jsonl", ".ndjson")
+DATA_SUFFIXES = (
+    ".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".parquet", ".feather", ".arrow",
+    ".json", ".jsonl", ".ndjson",
+)
 _RECIPE_SUFFIXES = (".yaml", ".yml")
 
 #: One tool call at a time. MCP runs sync tools on worker threads, and the warning
@@ -280,10 +283,16 @@ def _opt_path(value: Any, what: str) -> Path | None:
 
 
 def _with_suffix(path: Path, what: str, suffixes: tuple[str, ...]) -> Path:
-    if path.suffix.lower() not in suffixes:
+    from ._formats import COMPRESSIBLE_SUFFIXES, COMPRESSIONS, split_suffix
+
+    suffix, compression = split_suffix(path, probe=False)
+    if compression is not None and suffix in suffixes and suffix in COMPRESSIBLE_SUFFIXES:
+        return path  # out.csv.gz: CSV in a gzip stream
+    if path.suffix.lower() in COMPRESSIONS or path.suffix.lower() not in suffixes:
         raise InvalidArgument(
-            f"{what} must end in one of {', '.join(suffixes)}, got {path.name!r}. "
-            "The extension decides the file format, so a wrong one would write the "
+            f"{what} must end in one of {', '.join(suffixes)}, got {path.name!r}"
+            + (" (CSV and JSON may add .gz, .bz2, .xz, .zst or .zip)" if ".csv" in suffixes else "")
+            + ". The extension decides the file format, so a wrong one would write the "
             "wrong kind of file."
         )
     return path

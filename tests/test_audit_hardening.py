@@ -95,7 +95,7 @@ def test_stream_refuses_non_csv(tmp_path: Path):
     xlsx = tmp_path / "w.xlsx"
     pd.DataFrame({"a": [1]}).to_excel(xlsx, index=False)
     recipe = Recipe.from_dict({"version": 1, "columns": {"a": {"ops": ["strip_whitespace"]}}})
-    with pytest.raises(cf.CleanFrameError, match="CSV-family"):
+    with pytest.raises(cf.CleanFrameError, match=r"Use apply_recipe\(\) for Excel"):
         cf.stream_apply(recipe, xlsx, tmp_path / "o.csv", check_drift=False)
 
 

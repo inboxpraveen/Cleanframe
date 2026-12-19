@@ -495,11 +495,24 @@ def _sketch(value: str) -> str:
     return "".join(out)
 
 
+#: Longest pattern sent to a model. A paragraph of free text sketches to ``A+ A+ A+ …``
+#: for hundreds of characters; the first few dozen already say "prose".
+PROMPT_SKETCH_CHARS = 40
+
+
+def _prompt_sketch(value: str) -> str:
+    """:func:`_sketch`, capped at :data:`PROMPT_SKETCH_CHARS` so prose stays cheap."""
+    sketch = _sketch(value)
+    if len(sketch) <= PROMPT_SKETCH_CHARS:
+        return sketch
+    return sketch[: PROMPT_SKETCH_CHARS - 1] + "…"
+
+
 def value_sketches(series: pd.Series, k: int = 3) -> list[str]:
     """Top-``k`` structural patterns for a column (no raw values leak)."""
     counts: dict[str, int] = {}
     for v in series.dropna().head(500).tolist():
-        s = _sketch(v if isinstance(v, str) else str(v))
+        s = _prompt_sketch(v if isinstance(v, str) else str(v))
         counts[s] = counts.get(s, 0) + 1
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     return [s for s, _ in ranked[:k]]
@@ -514,12 +527,12 @@ def _anonymize_value(value: Any, semantic_type: str) -> str:
         digits = re.sub(r"\D", "", s)
         return ("+" + "X" * max(len(digits), 10)) if digits else "+XXXXXXXXXX"
     if semantic_type in ("currency", "float", "integer", "unit"):
-        return _sketch(s)
+        return _prompt_sketch(s)
     if semantic_type in ("id",):
-        return _sketch(s)
+        return _prompt_sketch(s)
     # Categories / text: keep short tokens (city names help planning) but mask long strings.
     if len(s) > 24:
-        return _sketch(s)
+        return _prompt_sketch(s)
     return s
 
 
@@ -566,14 +579,16 @@ def build_metadata(
         }
         if exposure == LLMExposure.SAMPLE:
             entry["example_values"] = _sample_for_llm(cp, df[cp.name])
-            entry["sample_note"] = (
-                "emails, phones and long strings are redacted; short "
-                "category/text values are sent verbatim"
-            )
         columns.append(entry)
 
-    payload: dict[str, Any] = {
-        "row_count": profile.n_rows,
+    payload: dict[str, Any] = {"row_count": profile.n_rows}
+    if exposure == LLMExposure.SAMPLE:
+        # Said once for every column's example_values, not repeated per column.
+        payload["sample_note"] = (
+            "example_values: emails, phones and long strings are redacted; short "
+            "category/text values are sent verbatim"
+        )
+    payload.update({
         "columns": columns,
         # Only the structured facts of each issue are forwarded — NOT the free-text
         # message, which can embed a raw cell value (a constant column's value, a
@@ -586,7 +601,7 @@ def build_metadata(
             }
             for i in issues
         ],
-    }
+    })
     if schema is not None:
         payload["target_schema"] = schema.to_dict()
     return payload
@@ -643,8 +658,9 @@ def build_prompt(metadata: dict) -> tuple[str, str]:
     system = _SYSTEM_PROMPT.replace("{ops}", _op_catalog("column")).replace(
         "{frame_ops}", _op_catalog("frame")
     )
+    # Compact JSON: indentation is about a third of the tokens on a wide file.
     user = "Here is the dataset metadata. Produce the JSON recipe.\n\n" + json.dumps(
-        metadata, indent=2, ensure_ascii=False
+        metadata, ensure_ascii=False, separators=(",", ":")
     )
     return system, user
 

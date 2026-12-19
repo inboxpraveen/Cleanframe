@@ -117,9 +117,24 @@ def test_late_format_drift_is_caught_beyond_head(tmp_path):
         cf.stream_apply(recipe, p, tmp_path / "o.csv", chunksize=50)
 
 
-def test_bool_with_blank_across_chunks_is_refused_not_guessed(tmp_path):
+@pytest.mark.parametrize("out_name", ["o.csv", "o.jsonl"])
+def test_bool_with_blank_across_chunks_streams_like_a_whole_read(tmp_path, out_name):
+    # Chunks without the blank read as bool, the whole file as True/False/NaN objects.
     p = tmp_path / "b.csv"
-    pd.DataFrame({"f": ["True", "False", "True", "", "False", "True"]}).to_csv(p, index=False)
+    pd.DataFrame({"f": ["True", "False", "true", "", "FALSE", "True"]}).to_csv(p, index=False)
+    recipe = Recipe.from_dict({"version": 1, "columns": {"f": {"ops": ["strip_whitespace"]}}})
+    whole = cf.apply_recipe(p, recipe, check_drift=False).dataframe
+    assert whole["f"].tolist()[:3] == [True, False, True]
+    ref = cf.write_frame(whole, tmp_path / f"ref_{out_name}")
+    for chunksize in (1, 2, 4, 100):
+        out = tmp_path / out_name
+        cf.stream_apply(recipe, p, out, chunksize=chunksize, check_drift=False, overwrite=True)
+        assert out.read_bytes() == ref.read_bytes()
+
+
+def test_bool_mixed_with_text_across_chunks_is_refused_not_guessed(tmp_path):
+    p = tmp_path / "b.csv"
+    pd.DataFrame({"f": ["True", "False", "maybe", "True"]}).to_csv(p, index=False)
     recipe = Recipe.from_dict({"version": 1, "columns": {"f": {"ops": ["strip_whitespace"]}}})
     with pytest.raises(CleanFrameError, match="booleans"):
         cf.stream_apply(recipe, p, tmp_path / "o.csv", chunksize=2, check_drift=False)

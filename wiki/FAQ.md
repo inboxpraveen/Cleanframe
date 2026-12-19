@@ -79,11 +79,14 @@ pip install "cleanframe-engine[excel]"
 That covers `.xlsx` / `.xlsm`. A legacy `.xls` needs `pip install xlrd`; writing
 `.xls` is refused — write `.xlsx`.
 
-## How do I handle Parquet?
+## How do I handle Parquet, Feather or compressed files?
 
 ```bash
-pip install "cleanframe-engine[parquet]"
+pip install "cleanframe-engine[parquet]"   # Parquet and Feather/Arrow
 ```
+
+Compressed CSV and JSON need nothing extra: `orders.csv.gz`, `.bz2`, `.xz`, `.zip`
+(one data file inside) and `.zst` (with `zstandard`) are read and written by name.
 
 ## How do I clean an Excel file with multiple sheets?
 
@@ -95,7 +98,9 @@ Multi-sheet workbooks now raise if no sheet is chosen. Use
 
 Yes — `cf.stream_apply(recipe, in_path, out_path, chunksize=N)` (CLI
 `apply FILE --recipe R --chunksize N`) replays row-independent recipes
-out-of-core. Global ops (dedup, `fill_na` mean/median/…) are refused; peak
+out-of-core over CSV, Parquet, Feather and JSON Lines, plain or compressed. Plan
+on a sample first with `clean(..., sample_rows=N)` (CLI `--sample-rows N`); the
+recipe keeps no row limit. Global ops (dedup, `fill_na` mean/median/…) are refused; peak
 memory is bounded by the chunk size, not file size.
 
 ## It read my CSV as one column / wrong encoding?

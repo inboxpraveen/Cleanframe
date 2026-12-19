@@ -4,8 +4,8 @@
 
 | Version | Maintenance |
 |---------|-------------|
-| 0.7.x | Current release line for bug fixes and security fixes |
-| 0.6.x, 0.5.x, 0.4.x | Reports accepted. Use the current release for fixes. Backports are considered case by case. |
+| 0.8.x | Current release line for bug fixes and security fixes |
+| 0.7.x, 0.6.x, 0.5.x, 0.4.x | Reports accepted. Use the current release for fixes. Backports are considered case by case. |
 | 0.3.x | Security fixes only |
 | < 0.3 | End of support |
 

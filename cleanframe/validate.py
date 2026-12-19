@@ -100,7 +100,7 @@ def _regex_mask(series: pd.Series, pattern: str) -> pd.Series:
         compiled = safe_compile_regex(pattern)
     except ValueError as exc:
         raise RecipeError(str(exc)) from exc
-    return series.isna() | map_pure(series, lambda v: bool(compiled.search(str(v))))
+    return series.isna() | map_pure(series, lambda v: bool(compiled.search(str(v)))).astype(bool)
 
 
 def pass_mask(rule: ValidationRule, series: pd.Series) -> pd.Series:

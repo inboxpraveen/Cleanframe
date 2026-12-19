@@ -75,7 +75,9 @@ Counts alone cannot establish that two labels mean the same thing.
 | Detector scans | Sample first 50k non-null values / column | `DETECTOR_SAMPLE_CAP` in `_util` |
 | Cell diff detail | Store ≤ 100k changes; counts stay exact | `options={"max_diff_changes": N}` or `None` |
 | Executor | Snapshots the op-touched columns for the diff, so the peak is the frame **plus** those columns, about 2.2× the frame when most columns are cleaned (measured: 3M rows, 4.8 GB peak for a 2.1 GB frame); far less when few are touched | Process one file at a time; use `stream_apply` for row-independent recipes; chunk upstream otherwise |
-| Streaming replay | Peak memory bounded by chunk, not file size | `stream_apply(..., chunksize=N)` / CLI `apply --chunksize N` |
+| Streaming replay | Peak memory bounded by chunk, not file size (measured: 1M rows, 8 columns, 100 MB CSV → Parquet, about 240 MB peak, 18 s) | `stream_apply(..., chunksize=N)` / CLI `apply --chunksize N` |
+| Planning a huge file | `clean` holds the whole file (measured: 1M rows, 100 MB CSV, about 700 MB peak, 27 s) | `clean(..., sample_rows=N)` / CLI `clean --sample-rows N`, then stream the replay. Measured on 1M rows with a 50,000-row sample, including the streamed pass that records the whole file's types: Parquet about 115 MB added memory, 2.5 s; CSV about 75 MB, 5 s; JSON Lines about 200 MB, 6.5 s |
+| LLM prompt | Compact JSON; long-text patterns capped at 40 characters (a 300-column file is about 10k tokens) | `llm_exposure="metadata"` sends no cell values |
 | Profiling | Pattern sample capped at 5k | Built-in |
 | LLM SAMPLE | Cap 10k before shuffle | Built-in |
 
@@ -88,14 +90,31 @@ result = cf.clean(df, options={"max_diff_changes": None})
 **Practical guidance**
 
 - Prefer Parquet over CSV for multi-million-row files (`pip install "cleanframe-engine[parquet]"`).
-- Profile/report on a sample; apply the committed recipe to the full file.
+- Plan on a sample with `sample_rows=` (CLI `--sample-rows`), commit the recipe, and
+  stream the full file. Do not use `nrows=` for this: `nrows` is recorded in the
+  recipe, so the replay would also stop after N rows.
 - Do not keep `result.diff.changes` in memory longer than needed. Use
   `result.diff.summary()` for metrics.
 
 ### Out-of-core streaming
 
 Use `stream_apply(recipe, in_path, out_path, chunksize=100_000)` or
-`cleanframe apply FILE --recipe R --chunksize 100000` for large CSV files.
+`cleanframe apply FILE --recipe R --chunksize 100000` for large files. Streaming
+reads CSV/TSV, Parquet, Feather/Arrow and JSON Lines (CSV and JSON Lines may be
+compressed) and writes CSV/TSV, JSON Lines, Parquet or Feather, chosen by the output
+file's extension. Parquet and Feather output are staged as compressed Arrow files
+beside the output, so a column that is empty in the first chunk still gets the type
+later chunks give it, and are then written in row groups of about 128,000 rows. CSV
+output with a datetime or timedelta column from Parquet/Feather input is staged too
+(as pickled chunks), because pandas picks the column's text format (bare dates, or
+times with fractional seconds) from all of its values. Staging needs temporary disk
+beside the output of roughly the output's size. Nothing is left behind if the run
+fails or a quality gate stops it.
+
+Measured on 1M rows and 9 columns from Parquet with `chunksize=100000`: Parquet
+output 5.5 s and about 230 MB of added memory; CSV output 7.7 s; CSV output with a
+timestamp column 10.4 s, 240 MB, and about 140 MB of staging on disk.
+
 Peak memory depends on chunk size and column count. With five columns and
 50,000 rows per chunk, a 600,000-row test peaked at about 270 MB. Measure
 your own files before setting a memory budget.
@@ -115,9 +134,13 @@ beyond the first 200 rows, is refused with a `DriftError` exactly as
 writes, with those types pinned, so the streamed file is byte-identical to a
 whole-frame replay in every drift mode (including `on_drift="warn"` /
 `check_drift=False`). A value that cannot be read is a `CleanFrameError` naming
-the chunk, never a raw pandas exception. A column that mixes booleans with
-blanks or other values across chunks has no chunk-independent equivalent and is
-refused (run it whole-frame).
+the chunk, never a raw pandas exception. A CSV column of booleans with blanks
+streams as `True`/`False`/missing, as a whole-file read gives it. A column that mixes
+booleans with other text across chunks has no chunk-independent equivalent and is
+refused (run it whole-frame). Parquet and Feather keep their stored types; an
+integer column with a null anywhere becomes float in every chunk, and a categorical
+column keeps the whole file's categories. JSON Lines types follow the whole file
+too: a key that first appears late in the file is still a column of every chunk.
 
 For `parse_number`, replay also checks the first 20,000 non-null values of each
 relevant text column for a changed decimal or thousands convention. The streaming
@@ -125,7 +148,7 @@ reader examines that sample using the final column types, before opening its out
 `parse_date` keeps each timestamp's local clock when dropping a time zone, including
 when successive rows have different offsets. Streamed dates need explicit input
 formats and a text output format. Use whole-frame replay for raw datetime output.
-Both cleaned data and quarantine support comma-separated CSV or tab-separated TSV.
+Cleaned data and quarantine may each be CSV/TSV, JSON Lines, Parquet or Feather.
 
 The output file is written to a temporary sibling and moved into place only
 after the whole stream succeeds; a quarantine file is written **only** when you

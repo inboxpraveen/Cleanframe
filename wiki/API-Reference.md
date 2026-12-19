@@ -16,7 +16,7 @@ Profile, plan, and clean.
 
 | Parameter | Type | Default | Notes |
 |-----------|------|---------|-------|
-| `data` | DataFrame \| path | required | CSV/TSV/Excel/Parquet/JSON via `read_frame` |
+| `data` | DataFrame \| path | required | CSV/TSV/Excel/Parquet/Feather/JSON, plain or compressed, via `read_frame` |
 | `target_schema` / `schema` | Schema \| path \| dict | `None` | Drives mapping + validations |
 | `llm` | `None` \| `"provider/model"` \| client | `None` | Rules-only when omitted |
 | `mode` | `"review"` \| `"auto"` \| `"strict"` | `"review"` | |
@@ -31,7 +31,8 @@ Profile, plan, and clean.
 | `source` | `str` \| `None` | `None` | Label recorded in the recipe / report for a DataFrame input |
 | `sheet` | `str` \| `int` \| `None` | `None` | Excel sheet name, or 0-based index (file input) |
 | `columns` | `list[str]` \| `None` | `None` | `usecols` filter in file order |
-| `nrows` | `int` \| `None` | `None` | Read only the first N data rows (file input) |
+| `nrows` | `int` \| `None` | `None` | Read only the first N data rows (file input). Recorded in the recipe, so replay reads the same N rows |
+| `sample_rows` | `int` \| `None` | `None` | Plan on the first N data rows of a large file. Not recorded: replay reads every row. The returned frame, diff and report cover the sample; one more pass records the whole file's column types, and values the sample never showed raise a `CleanFrameWarning` and stop replay as drift |
 | `skiprows` | `int` \| `list[int]` \| `None` | `None` | Data rows to drop. An integer drops the first N and keeps the header, a list names 1-based data rows. Diff `row_id` is slice-relative |
 | `header_row` | `int` \| `None` | `None` | 0-based line (CSV) / row (Excel) that holds the column names, for files with title rows above the header. Everything above it is skipped; recorded in the recipe `read:` section |
 | `correct_format` | `bool` | `True` | CSV encoding + delimiter auto-detect, pinned to `read:`; ambiguous delimiter raises (CLI `--no-correct`) |
@@ -190,10 +191,24 @@ A multi-sheet workbook with no sheet selected raises `CleanFrameError` listing t
 
 ## Out-of-core streaming
 
-Replay a **row-independent** recipe over a CSV in chunks. Use `chunksize` to control peak memory.
+Replay a **row-independent** recipe over a large file in chunks. Use `chunksize` to control peak memory.
+
+| Input | Output |
+|-------|--------|
+| CSV/TSV, plain or `.gz`/`.bz2`/`.xz`/`.zst`/`.zip` | CSV/TSV, plain or compressed |
+| Parquet, Feather/Arrow IPC (needs `[parquet]`) | Parquet, Feather (needs `[parquet]`) |
+| JSON Lines (`.jsonl`/`.ndjson`), plain or compressed | JSON Lines, plain or compressed |
+
+The output format follows `out_path`'s extension. A `.json` array and Excel cannot be
+streamed. Streamed output equals a whole-file `apply_recipe` replay: the first pass
+learns the types a whole-file read gives (an integer column with a blank anywhere is
+float, a boolean column with a blank holds `True`/`False`/missing), and the second
+pass writes with those types.
 
 ```python
 summary = cf.stream_apply(recipe, "big.csv", "clean.csv", chunksize=100_000)
+cf.stream_apply(recipe, "events.parquet", "events.clean.parquet")
+cf.stream_apply(recipe, "export.csv.gz", "clean.jsonl.gz")
 summary.rows_in, summary.rows_out, summary.changed_cells
 summary.rows_dropped, summary.rows_quarantined, summary.chunks
 print(summary.render())
@@ -218,12 +233,30 @@ the `unique` validator, and custom operations without an explicit streaming decl
 
 CLI: `cleanframe apply FILE --recipe R --chunksize N [--out O]` streams; global-op recipes print a clear refusal.
 
+To plan on a sample of a file too big to load and then replay all of it:
+
+```python
+result = cf.clean("big.csv", sample_rows=200_000)   # plans on the first 200,000 rows
+result.recipe.save("big.recipe.yaml")              # no row limit in read:
+cf.stream_apply("big.recipe.yaml", "big.csv", "big.clean.parquet")
+```
+
 ---
 
 ## IO
 
+Formats follow the file name. Reading accepts `.csv`/`.tsv`/`.txt`/`.dat`,
+`.xlsx`/`.xlsm`/`.xls`, `.parquet`, `.feather`/`.arrow`, `.json` and `.jsonl`/`.ndjson`.
+CSV and JSON may be compressed: `orders.csv.gz`, `.bz2`, `.xz`, `.zst` (needs
+`zstandard` before Python 3.14) or `.zip` (one data file; macOS `__MACOSX` entries are
+ignored, and `export.zip` takes its format from the file inside). Writing accepts the
+same formats except legacy `.xls`. Compressed output is reproducible byte for byte
+(gzip headers carry no timestamp), and JSON output writes datetimes as ISO 8601 text.
+
 ```python
 cf.read_frame("data.parquet")
+cf.read_frame("orders.csv.gz")                # decompressed on the fly
+cf.write_frame(df, "out.jsonl.gz")
 cf.read_frame("data.csv", text=True)          # every field verbatim
 cf.read_frame("data.csv", blank_lines=2)      # empty lines above the header
 cf.write_frame(df, "out.csv")                 # formula-safe by default

@@ -112,7 +112,8 @@ cleanframe clean examples/messy_customers.csv \
 | Flag | Meaning |
 |------|---------|
 | `--recipe PATH` | Recipe output (default: `<file>.recipe.yaml`) |
-| `--out PATH`, `-o` | Cleaned data output (csv/tsv/xlsx/parquet/json) |
+| `--out PATH`, `-o` | Cleaned data output (csv/tsv/xlsx/parquet/feather/json/jsonl; CSV and JSON may end in .gz/.bz2/.xz/.zst/.zip) |
+| `--sample-rows N` | Plan on the first N data rows; the recipe keeps no row limit (see [Streaming mode](#streaming-mode)) |
 | `--out-dir DIR` | Write recipe, cleaned data, code and report into `DIR` |
 | `--code PATH` | Export standalone pandas to this `.py` |
 | `--report PATH` | Write an HTML diff report here |
@@ -153,7 +154,7 @@ cleanframe apply new.csv --recipe customer.recipe.yaml --force   # ignore drift 
 | `--no-drift-check` | Skip the schema-drift check |
 | `--force` | Apply even when schema drift is detected (`on_drift=ignore`); `--mode strict` stops regardless |
 | `--overwrite` | Allow writing output over the input file (loses the original) |
-| `--chunksize N` | Stream the CSV in chunks of N rows (out-of-core; row-independent recipes only). N must be 1 or more |
+| `--chunksize N` | Stream the file in chunks of N rows (out-of-core; row-independent recipes only). Reads CSV/TSV, Parquet, Feather and JSON Lines, plain or compressed; writes the format of `--out`. N must be 1 or more |
 | `--dry-run` | Run the full replay and checks without writing files. Incompatible with `--out`, `--report`, `--quarantine` and `--overwrite` |
 | `--min-rows-out N` | Require at least N cleaned rows |
 | `--max-quarantined N` | Allow at most N distinct quarantined rows |
@@ -241,7 +242,26 @@ Every name in a workbook recipe's `sheets` mapping is required on replay. A miss
 
 ## Streaming mode
 
-`apply --chunksize N` streams the CSV out of core. `--report`, the selection flags (`--sheet`, `--columns`, `--nrows`, `--skiprows`) and the read flags (`--sep`, `--encoding`, `--text`) are refused: the recipe's `read:` section governs how the file is read and sliced.
+`apply --chunksize N` streams the input out of core. Input may be CSV/TSV, Parquet,
+Feather/Arrow or JSON Lines, and CSV or JSON Lines may be compressed (`.gz`, `.bz2`,
+`.xz`, `.zst`, `.zip`). The output format follows `--out`: `.csv`/`.tsv`,
+`.jsonl`, `.parquet` or `.feather`, and text formats may end in a compression suffix.
+Excel and `.json` arrays need the whole result and are refused.
+
+For a file too large to plan in memory, plan on a sample and stream the replay:
+
+```bash
+cleanframe clean big.csv.gz --sample-rows 200000 --out-dir review
+cleanframe apply big.csv.gz --recipe review/big.recipe.yaml --chunksize 100000 --out big.clean.parquet
+```
+
+Unlike `--nrows`, `--sample-rows` is not recorded in the recipe, so the replay reads
+every row. After planning, one more pass over the whole file (bounded memory for CSV,
+Parquet, Feather and JSON Lines; a full read for Excel) records the file's column types
+and row count. A blank past the sample that turns integers into floats is therefore not
+drift. Values the sample never showed (text or `2.5` in an integer column, a new column)
+are printed as a warning when you plan, and replaying the recipe stops with drift before
+anything is written. A new date format past the sample is drift as well. `--report`, the selection flags (`--sheet`, `--columns`, `--nrows`, `--skiprows`) and the read flags (`--sep`, `--encoding`, `--text`) are refused: the recipe's `read:` section governs how the file is read and sliced.
 
 ## `--json` run summary
 
@@ -250,7 +270,7 @@ human-readable output goes to stderr, so `cleanframe ... --json | jq` is safe in
 
 ```json
 {
-  "cleanframe_version": "0.7.0",
+  "cleanframe_version": "0.8.0",
   "command": "apply",
   "input": "incoming.csv",
   "status": "ok",

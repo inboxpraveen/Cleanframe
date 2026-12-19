@@ -7,6 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] (2026-12-20)
+
+### Added
+
+- Stream Parquet, Feather/Arrow IPC and JSON Lines input with `stream_apply` and
+  `cleanframe apply --chunksize`, not only CSV. Streamed output can be CSV/TSV,
+  JSON Lines, Parquet or Feather, chosen by the output file's extension, and equals
+  a whole-file replay: column types come from a first pass over every row.
+- Read and write compressed CSV and JSON by name: `.gz`, `.bz2`, `.xz`, `.zip` and
+  `.zst` (`zstandard` before Python 3.14). A zip holding one data file is read
+  directly, macOS `__MACOSX` entries are ignored, and a zip with several files is
+  refused with their names. Compressed output is reproducible byte for byte.
+- Read and write Feather (`.feather`, `.arrow`) with the `[parquet]` extra.
+- Plan a large file on a sample with `clean(..., sample_rows=N)` or
+  `cleanframe clean --sample-rows N`. Unlike `nrows`, the limit is not recorded in
+  the recipe, so replay reads every row. Parquet, Feather and JSON Lines stop
+  reading after the sample. One more bounded-memory pass records the whole file's
+  column types and row count, so a blank past the sample is not drift on replay,
+  while values the sample never showed (text or `2.5` in an integer column, a new
+  column) raise a `CleanFrameWarning` and stop replay as drift. On a 1M-row Parquet
+  file, planning on 50,000 rows takes 2.5 s and about 115 MB of added memory, where
+  planning on every row takes 21 s and 700 MB.
+- MCP tools accept compressed CSV and JSON output names such as `out.csv.gz`.
+
+### Changed
+
+- Prompts sent to an LLM planner or decision model are compact JSON. Long-text
+  patterns are capped at 40 characters and the sample note is sent once, not per
+  column. A 300-column file costs about 10,000 tokens instead of 16,000 (13,000
+  instead of 32,000 with `llm_exposure="sample"`). The CleanBench leaderboard was
+  measured with the earlier prompt.
+- JSON output writes datetimes as ISO 8601 text instead of epoch milliseconds,
+  the format pandas 4 adopts.
+- Writing to an unknown extension (for example `out.data`) is refused instead of
+  silently writing CSV, and `out.parquet.gz` is refused because Parquet compresses
+  internally.
+- Default output names drop a compression suffix: `cleanframe clean orders.csv.gz`
+  writes `orders.recipe.yaml` and `orders.clean.csv` (0.7.0 wrote
+  `orders.csv.recipe.yaml`), with or without `--out-dir`, and the GitHub Action names
+  its output `orders.clean.csv`.
+- A Parquet file's stored pandas index is read as columns. `df.set_index("order_id")
+  .to_parquet(...)` used to lose `order_id` without a word.
+- `columns=` naming a column twice is refused. Parquet and Feather returned the
+  column four times.
+- Writing a bare `export.zip` always writes CSV in a member named `export.csv`; the
+  format no longer depends on what an existing `export.zip` held.
+- Streamed Parquet and Feather output is written in row groups of about 128,000 rows
+  however small `chunksize` is, instead of one group per chunk.
+
+### Fixed
+
+- Streaming a CSV column of booleans with blanks no longer stops with a refusal; it
+  holds `True`/`False`/missing exactly as a whole-file read does.
+- A row with more fields than the header names its line and field counts instead
+  of showing pandas' tokenizer error. An invalid line in a JSON Lines file names its
+  line number.
+- A missing pyarrow is reported in one line with the install command.
+- Email, URL, phone and pattern checks on an empty frame no longer raise a
+  deprecation warning under pandas 3.
+- A corrupt, encrypted or unsupported compressed file (bad CRC, Deflate64 zip,
+  truncated gzip, damaged `.zst`) is a clear `CleanFrameError` in `clean`, `report`
+  and the CLI, not an internal error. A failed zip open no longer keeps the file
+  locked on Windows.
+- Streamed CSV output equals a whole-file write for datetime and timedelta columns
+  from Parquet/Feather (bare dates, times and fractional seconds are chosen from the
+  whole column), and for JSON Lines columns mixing integers and floats.
+- Streaming an empty `.jsonl` or Parquet file is refused as a whole-file read refuses
+  it, instead of replacing the output with an empty file.
+- A JSON Lines file named `.json.zst`, Feather v1 files with `columns=`, and names with
+  dots such as `dump.2024-12-01.gz` or `orders_v2.1.zip` are read.
+
+### Upgrade notes
+
+Existing recipes replay unchanged, except for Parquet files that store a named
+pandas index (see the last item). These outputs can differ from 0.7.0:
+
+- JSON and JSON Lines output write datetime columns as ISO 8601 text
+  (`"2024-01-05T00:00:00.000"`) where 0.7.0 wrote epoch milliseconds. Pass
+  `date_format="epoch"` to `write_frame` to keep the old form.
+- `write_frame` and `--out` refuse an extension CleanFrame does not know, such as
+  `.data` or `.out`, instead of writing CSV under that name. Rename the target to
+  `.csv` (or `.tsv`).
+- A path ending in `.gz`, `.bz2`, `.xz`, `.zst` or `.zip` is now compressed. In 0.7.0
+  `out.csv.gz` was gzipped by pandas' own inference, and `out.json.gz` was written as
+  gzipped CSV, not JSON.
+- In CSV output, a text column that holds numbers keeps each number as it was:
+  `[1, 2.5]` from JSON is written `1` and `2.5`, where 0.7.0 wrote `1.0` and `2.5`.
+  Numeric columns are written as before.
+- A Parquet file with a stored named index now has that index as its first columns. A
+  recipe planned on such a file with 0.7.0 reports them as new columns on replay:
+  re-plan it, or pass `columns=` to read the columns the recipe expects.
+
 ## [0.7.0] (2026-12-12)
 
 ### Added
@@ -694,7 +786,8 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
   deterministic executor, validation/quarantine, cell-level diff, schema drift, HTML reports,
   codegen, and CLI.
 
-[Unreleased]: https://github.com/inboxpraveen/Cleanframe/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/inboxpraveen/Cleanframe/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.8.0
 [0.7.0]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.7.0
 [0.6.1]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.6.1
 [0.6.0]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.6.0
