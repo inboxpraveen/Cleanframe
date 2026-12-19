@@ -559,6 +559,8 @@ def test_json_zst_holding_json_lines(tmp_path):
 
 
 @needs_arrow
+# pyarrow 25+ warns that Feather v1 is deprecated; the file must still read.
+@pytest.mark.filterwarnings("ignore:Feather V1 files are deprecated:DeprecationWarning")
 def test_feather_v1_reads_with_columns_and_samples(tmp_path):
     import pyarrow.feather as feather
 

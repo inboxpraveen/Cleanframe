@@ -763,7 +763,7 @@ def suggest_update(
         # in the full file might always have existed outside the projection.
         # Inspect headers and retain only surviving selections until a caller
         # explicitly identifies the replacement columns.
-        probe = {**effective, "columns": None}
+        probe: dict[str, Any] = {**effective, "columns": None}
         if isinstance(data, pd.DataFrame):
             header, source = _as_frame(data.iloc[:0], source, **probe)
         else:
