@@ -153,7 +153,20 @@ Cleaned data and quarantine may each be CSV/TSV, JSON Lines, Parquet or Feather.
 The output file is written to a temporary sibling and moved into place only
 after the whole stream succeeds; a quarantine file is written **only** when you
 pass `quarantine_path` (CLI `--quarantine`). Otherwise quarantined rows are
-counted and a warning says they were not saved, exactly like `apply`.
+counted and a warning says they were not saved, exactly like `apply`. The
+quarantine is moved into place just before the output, and put back as it was if
+the output cannot be moved (a file locked by another program), so the two files on
+disk always come from the same run.
+
+Parquet and Feather output are byte-identical to a whole-file write too, whatever
+the chunk size: both write Parquet row groups of 131,072 rows and Feather record
+batches of 65,536 rows, and store no pandas index. Arrow files in the IPC *stream*
+format (what `pyarrow.ipc.new_stream` and Arrow Flight write) are read like Feather
+files, whole or streamed.
+
+Compressed CSV input is decompressed once per pass over the file (the format check,
+the read and the inference check each make one). On 1M rows (99 MB, 11 MB gzipped)
+planning took 29.3 s for the plain file and for its `.gz` and `.zst` copies alike.
 
 ### Multi-sheet Excel & format auto-correction
 

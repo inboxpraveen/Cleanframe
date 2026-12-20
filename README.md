@@ -133,12 +133,12 @@ changed 16 incorrectly. Review new mappings before replay.
 
 | On CleanBench (60 scenarios, 436 fixable cells) | Accuracy | Safe-apply precision | Cells fixed / corrupted |
 |---|---|---|---|
-| `openrouter/deepseek/deepseek-v4-flash-0731` | 99.0% | 100.0% | 397 / 0 |
-| `openrouter/liquid/d1-ultra` (decision model, 690 ms) | 96.7% | 100.0% | 301 / 6 |
-| `openrouter/z-ai/glm-5.3-flash` | 95.6% | 100.0% | 375 / 6 |
+| `openrouter/z-ai/glm-5.3-flash` | 98.1% | 100.0% | 375 / 0 |
+| `openrouter/minimax/minimax-m3.1-flash` | 97.0% | 100.0% | 386 / 0 |
+| `openrouter/liquid/d1-ultra` (decision model, 486 ms) | 97.1% | 100.0% | 292 / 6 |
 | CleanFrame's rules alone | 54.6% | 87.5% | 68 / 16 |
 
-All seven systems, with latency and cost: [bench/LEADERBOARD.md](https://github.com/inboxpraveen/Cleanframe/blob/main/bench/LEADERBOARD.md).
+All eight systems, with latency and cost (measured with CleanFrame 0.8.0): [bench/LEADERBOARD.md](https://github.com/inboxpraveen/Cleanframe/blob/main/bench/LEADERBOARD.md).
 
 ## What a model can see
 

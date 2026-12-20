@@ -246,7 +246,8 @@ cf.stream_apply("big.recipe.yaml", "big.csv", "big.clean.parquet")
 ## IO
 
 Formats follow the file name. Reading accepts `.csv`/`.tsv`/`.txt`/`.dat`,
-`.xlsx`/`.xlsm`/`.xls`, `.parquet`, `.feather`/`.arrow`, `.json` and `.jsonl`/`.ndjson`.
+`.xlsx`/`.xlsm`/`.xls`, `.parquet`, `.feather`/`.arrow` (Arrow IPC file or stream format),
+`.json` and `.jsonl`/`.ndjson`.
 CSV and JSON may be compressed: `orders.csv.gz`, `.bz2`, `.xz`, `.zst` (needs
 `zstandard` before Python 3.14) or `.zip` (one data file; macOS `__MACOSX` entries are
 ignored, and `export.zip` takes its format from the file inside). Writing accepts the

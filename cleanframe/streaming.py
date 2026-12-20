@@ -18,6 +18,7 @@ Row-ids in the (bounded) diff summary are global — offset by the chunk's start
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -671,6 +672,43 @@ def whole_file_fingerprint(
     }
 
 
+def _commit(
+    out_staged: Path | None, out_path: Path | None, q_staged: Path | None, q_path: Path | None
+) -> None:
+    """Move the staged quarantine, then the staged output, into place as one step.
+
+    The output goes last, so a new output always comes with its new quarantine. If
+    the output cannot be moved (a file locked by another program, say), the previous
+    quarantine file is put back, so the pair on disk stays the one from the same run.
+    """
+    backup: Path | None = None
+    if q_staged is not None and q_path is not None:
+        if q_path.exists() and out_staged is not None:
+            backup = q_path.with_name(f".cf-prev-{os.getpid()}-{q_path.name}")
+            os.replace(q_path, backup)
+        try:
+            os.replace(q_staged, q_path)
+        except OSError:
+            if backup is not None:
+                os.replace(backup, q_path)
+            raise
+    try:
+        if out_staged is not None and out_path is not None:
+            os.replace(out_staged, out_path)
+    except OSError:
+        if q_staged is not None and q_path is not None:
+            with contextlib.suppress(OSError):
+                if backup is not None:
+                    os.replace(backup, q_path)
+                else:
+                    q_path.unlink()
+        raise
+    finally:
+        if backup is not None:
+            with contextlib.suppress(OSError):
+                backup.unlink()
+
+
 def stream_apply(
     recipe: Recipe | str | Path | dict,
     in_path: str | Path,
@@ -858,11 +896,14 @@ def stream_apply(
             # Input handles are closed by now, so an explicit in-place write works on Windows.
             for writer in writers:
                 writer.close()
-            if q_writer is not None and q_path is not None:
-                os.replace(q_writer.path, q_path)
+            _commit(
+                out_writer.path if out_writer is not None else None,
+                out_path,
+                q_writer.path if q_writer is not None else None,
+                q_path,
+            )
+            if q_writer is not None:
                 summary.quarantine_path = q_path
-            if out_writer is not None and out_path is not None:
-                os.replace(out_writer.path, out_path)
     except OSError as exc:
         raise OutputError(f"Could not write streamed output: {exc}.") from exc
     return summary

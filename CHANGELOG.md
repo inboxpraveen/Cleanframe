@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Read Arrow files in the IPC stream format (written by `pyarrow.ipc.new_stream`,
+  Arrow Flight and many exporters) from `.arrow`/`.feather` paths: whole, sampled
+  and streamed. pandas reads only the IPC file format, so these were refused.
+
+### Changed
+
+- Streamed Parquet and Feather output are now byte-identical to a whole-file write
+  for every chunk size, as CSV and JSON Lines already were. Both paths write Parquet
+  row groups of 131,072 rows and Feather record batches of 65,536 rows. Whole-file
+  Parquet output therefore has smaller row groups than pandas' default, and
+  whole-file Feather output no longer stores a default RangeIndex in its pandas
+  metadata (it reads back the same).
+- In Feather output a null struct's fields are stored as null, as Parquet stores
+  them, so pandas reads the other rows' numbers back as numbers of one type.
+- Planning on a sample (`sample_rows`) now gives the whole-file advice a full read
+  gives: an Excel title row above the header, merged cells and uncached formulas,
+  and short CSV rows. Each warning appears once.
+
+### Benchmark
+
+- The CleanBench leaderboard is re-run with CleanFrame 0.8.0's compact prompts, and
+  `qwen/qwen3.8-flash` now has a complete, ranked run (eight systems). Input tokens
+  fell 20-28% on these small tables; reasoning models produced more output tokens,
+  and two providers' per-token billing rose, so some costs per 1,000 decisions are
+  higher than in the 0.6.0 run.
+
+### Fixed
+
+- A streamed run whose output cannot be moved into place (locked by another
+  program) puts the previous quarantine file back, so output and quarantine never
+  come from different runs.
+- Streaming a categorical Parquet or Feather column no longer reads the whole column
+  into memory to learn its categories; they are joined row group by row group.
+- Streamed output of a JSON Lines file made only of `{}` lines, of nested objects
+  whose keys differ between rows, of a text column that is empty in the first chunk,
+  and of null numbers or booleans now matches a whole-file write byte for byte.
+
 ## [0.8.0] (2026-12-20)
 
 ### Added
