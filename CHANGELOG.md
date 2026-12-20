@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] (2026-12-20)
+
 ### Added
 
 - Read Arrow files in the IPC stream format (written by `pyarrow.ipc.new_stream`,
@@ -825,7 +827,8 @@ now fail loudly, and a few transforms that quietly corrupted data no longer run.
   deterministic executor, validation/quarantine, cell-level diff, schema drift, HTML reports,
   codegen, and CLI.
 
-[Unreleased]: https://github.com/inboxpraveen/Cleanframe/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/inboxpraveen/Cleanframe/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.8.1
 [0.8.0]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.8.0
 [0.7.0]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.7.0
 [0.6.1]: https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.6.1

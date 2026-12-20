@@ -868,3 +868,109 @@ def test_sampled_planning_gives_the_whole_file_advice_once(tmp_path):
         with pytest.warns(cf.CleanFrameWarning) as caught:
             cf.clean(str(path), sample_rows=2)
         assert sum(needle in str(w.message) for w in caught) == 1, (path.name, needle)
+
+
+# ---------------------------------------------------------------------------
+# 0.8.1 pre-release review
+# ---------------------------------------------------------------------------
+@needs_arrow
+def test_feather_writes_dates_times_periods_and_intervals_with_gaps(tmp_path):
+    import datetime as dt
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pa.table({
+        "d": pa.array([dt.date(2024, 1, 1), None, dt.date(2024, 1, 3), None, dt.date(2024, 1, 5)], pa.date32()),
+        "t": pa.array([1000, None, 3000, 4000, None], pa.time32("ms")),
+    })
+    src = tmp_path / "dates.parquet"
+    pq.write_table(table, src)
+    _same_bytes_every_chunksize(src)
+    back = cf.read_frame(cf.write_frame(cf.read_frame(src), tmp_path / "d.feather", overwrite=True))
+    assert back["d"].tolist()[0] == dt.date(2024, 1, 1) and back["d"].isna().sum() == 2
+    ext = pd.DataFrame({
+        "p": pd.Series(pd.period_range("2020-01", periods=6, freq="M")).where(pd.Series(range(6)) % 2 == 0),
+        "i": pd.arrays.IntervalArray.from_tuples([(0, 1), None, (2, 3), (3, 4), None, (5, 6)]),
+    })
+    ext_src = tmp_path / "ext.parquet"
+    ext.to_parquet(ext_src, index=False)
+    _same_bytes_every_chunksize(ext_src, outs=(".feather",))
+
+
+@needs_arrow
+def test_null_slot_rewrite_keeps_every_value_of_a_sliced_array():
+    import datetime as dt
+
+    import pyarrow as pa
+
+    from cleanframe._stream_io import _canonical
+
+    arrays = [
+        pa.array([1, None, 3, None, 5, 6, None, 8, 9, 10]).slice(3),
+        pa.array([True, None, False, True, None, False, True, None, True]).slice(3),
+        pa.array([dt.date(2024, 1, 1), None, dt.date(2024, 1, 3), None], pa.date32()).slice(1),
+        pa.array([{"a": 1}, None, {"a": None}, {"a": 4}]).slice(1),
+        pa.array([None, pa.MonthDayNano([1, 2, 3])], pa.month_day_nano_interval()),
+    ]
+    for array in arrays:
+        out = _canonical(array)
+        assert out.type == array.type and out.to_pylist() == array.to_pylist()
+
+
+@needs_arrow
+def test_feather_keeps_the_row_count_of_a_frame_without_columns(tmp_path):
+    path = cf.write_frame(pd.DataFrame(index=range(5)), tmp_path / "z.feather")
+    assert len(pd.read_feather(path)) == 5
+    src = tmp_path / "e.jsonl"
+    src.write_text("{}\n{}\n{}\n")
+    _same_bytes_every_chunksize(src, outs=(".feather",))
+
+
+def test_read_advice_reaches_module_filters_and_survives_a_failed_read(tmp_path):
+    import warnings
+
+    src = tmp_path / "rep.csv"
+    src.write_text("a,b\n1,2\n3,4\na,b\n5,6\n")  # a repeated header row
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warnings.filterwarnings("ignore", module="cleanframe")
+        cf.clean(str(src), mode="auto")  # silenced by module, as in 0.8.0
+    with pytest.warns(cf.CleanFrameWarning, match="header"):
+        cf.clean(str(src), mode="auto", sample_rows=4)
+
+
+def test_an_unrestorable_quarantine_is_kept_and_named(tmp_path, monkeypatch):
+    src = tmp_path / "in.csv"
+    src.write_text("email\nok@example.com\nnot-an-email\n")
+    recipe = {"version": 1, "columns": [{"source": "email", "ops": ["normalize_email"]}],
+              "validate": [{"column": "email", "check": "valid_email", "on_fail": "quarantine"}]}
+    out, held = tmp_path / "out.csv", tmp_path / "held.csv"
+    out.write_text("old output\n")
+    held.write_text("old quarantine\n")
+    import cleanframe.streaming as streaming
+
+    real = streaming.os.replace
+
+    def fail(a, b):
+        if Path(b) == out or Path(a).name.startswith(".cf-prev-"):
+            raise PermissionError("locked")
+        return real(a, b)
+
+    monkeypatch.setattr(streaming.os, "replace", fail)
+    with pytest.raises(OutputError, match="previous quarantine is kept as"):
+        cf.stream_apply(recipe, src, out, chunksize=1, quarantine_path=held, overwrite=True, check_drift=False)
+    kept = list(tmp_path.glob(".cf-prev-*"))
+    assert len(kept) == 1 and kept[0].read_text() == "old quarantine\n"
+
+
+def test_parquet_row_groups_are_not_forced_on_fastparquet(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake(self, path, **kwargs):
+        seen.update(kwargs)
+        Path(path).write_bytes(b"PAR1")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", fake)
+    cf.write_frame(pd.DataFrame({"a": [1]}), tmp_path / "x.parquet", engine="fastparquet")
+    assert "row_group_size" not in seen

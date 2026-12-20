@@ -886,6 +886,11 @@ class ArrowChunkWriter(ChunkWriter):
             except BaseException:
                 sink.close()
                 raise
+        if self.suffix != ".parquet" and not len(schema) and self.rows:
+            # Rows without columns: only pandas' stored index keeps their count, as
+            # a whole-file write keeps it.
+            pd.DataFrame(index=range(self.rows)).to_feather(self.path)
+            return
         pending: list[Any] = []
         held = 0
         parquet = self.suffix == ".parquet"
@@ -1026,13 +1031,17 @@ def _canonical(array: Any) -> Any:
 
     A struct's fields are null wherever the struct is (as Parquet stores them);
     otherwise pandas reads a whole-file write's ``{"a": 2}`` back as ``2`` and a
-    streamed one's as ``2.0``.
+    streamed one's as ``2.0``. An extension type (a pandas Period or Interval) is
+    made canonical through its storage.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    if pa.types.is_struct(array.type):
-        fields = [array.type.field(i) for i in range(array.type.num_fields)]
+    kind = array.type
+    if isinstance(kind, pa.ExtensionType):
+        return pa.ExtensionArray.from_storage(kind, _canonical(array.storage))
+    if pa.types.is_struct(kind):
+        fields = [kind.field(i) for i in range(kind.num_fields)]
         children = array.flatten() if array.null_count else [array.field(i) for i in range(len(fields))]
         mask = pc.is_null(array) if array.null_count else None
         return pa.StructArray.from_arrays(
@@ -1041,11 +1050,18 @@ def _canonical(array: Any) -> Any:
     return _zero_under_nulls(array)
 
 
+#: Integer types to view a fixed-width column's values as, by bit width.
+_STORAGE_BITS = {8: "int8", 16: "int16", 32: "int32", 64: "int64"}
+
+
 def _zero_under_nulls(array: Any) -> Any:
     """Store zero (or false) beneath each null of a number, time or boolean column.
 
     The bytes under a null mean nothing, but they differ by origin (NaN from pandas,
-    zero from a cast), and they are written to the file.
+    zero from a cast), and they are written to the file. The values are rewritten
+    through an integer view of the same width (dates and times have no cast from a
+    plain integer), and the validity bitmap is rebuilt, so a sliced array keeps its
+    nulls where they are.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -1053,17 +1069,24 @@ def _zero_under_nulls(array: Any) -> Any:
     kind = array.type
     if not array.null_count:
         return array
-    if pa.types.is_boolean(kind):
-        zero = pa.scalar(False)
-    elif pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_temporal(kind):
-        zero = pa.scalar(0, pa.int64()).cast(kind, safe=False)
-    else:
-        return array
     if array.null_count == len(array):
         return pa.nulls(len(array), kind)
-    filled = pc.fill_null(array, zero)
+    if pa.types.is_boolean(kind):
+        filled = pc.fill_null(array, False)
+    elif (
+        (pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_temporal(kind))
+        and not pa.types.is_interval(kind)
+        and kind.bit_width in _STORAGE_BITS
+    ):
+        storage = getattr(pa, _STORAGE_BITS[kind.bit_width])()
+        filled = pc.fill_null(array.view(storage), 0)
+    else:
+        return array
+    valid = pc.is_valid(array)  # a fresh bitmap, from offset 0
+    if filled.offset or valid.offset:
+        filled, valid = pa.concat_arrays([filled]), pa.concat_arrays([valid])
     return pa.Array.from_buffers(
-        kind, len(array), [array.buffers()[0], filled.buffers()[1]], null_count=array.null_count
+        kind, len(array), [valid.buffers()[1], filled.buffers()[1]], null_count=array.null_count
     )
 
 

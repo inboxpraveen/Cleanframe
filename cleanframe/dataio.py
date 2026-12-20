@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import csv as _csv
+import importlib.util
 import io
 import json
 import os
@@ -1078,6 +1079,9 @@ def _read_frame(
     # Replay never sets it, so an nrows recorded in a recipe still types columns
     # from the whole file, as streaming does.
     head_only = bool(kwargs.pop("_head_only", False))
+    # A second read of the same file for its types only: the advice below was
+    # already given when the file was first read.
+    advice = bool(kwargs.pop("_advice", True))
     if not path.exists():
         raise CleanFrameError(f"Input file not found: {path}")
     if not path.is_file():
@@ -1166,10 +1170,10 @@ def _read_frame(
                 raise CleanFrameError("sheet must select a single sheet (a name or index).")
             # A sample read (head_only) plans for the whole sheet, so it gets the
             # whole-sheet advice too; these checks are bounded.
-            whole = nrows is None or head_only
+            whole = (nrows is None or head_only) and advice
             if header_row is None and whole:
                 _warn_excel_title_rows(path, sheet, df)
-            if skiprows is None:
+            if skiprows is None and advice:
                 _warn_repeated_header(path, df)
             if whole:
                 names = excel_sheet_names(path)
@@ -1246,9 +1250,9 @@ def _read_frame(
             raise CleanFrameError(
                 f"Could not parse {path.name}: {type(exc).__name__}: {_detail(exc)}.{hint}"
             ) from exc
-        if nrows is None or head_only:
+        if (nrows is None or head_only) and advice:
             _warn_csv_shape(path, kwargs["encoding"], kwargs.get("sep"), blank_lines)
-        if skiprows is None:
+        if skiprows is None and advice:
             _warn_repeated_header(path, df)
         return df
     except ImportError as exc:  # pragma: no cover - optional engine missing
@@ -1301,14 +1305,22 @@ def _write_dispatch(
     if suffix == ".parquet":
         from ._stream_io import PARQUET_GROUP_ROWS
 
-        # Streamed writes use the same row groups, so both give the same bytes.
-        df.to_parquet(target, index=False, **{"row_group_size": PARQUET_GROUP_ROWS, **kwargs})
+        if kwargs.get("engine", "auto") in ("auto", "pyarrow") and importlib.util.find_spec("pyarrow"):
+            # Streamed writes use the same row groups, so both give the same bytes.
+            # (fastparquet has no row_group_size.)
+            kwargs = {"row_group_size": PARQUET_GROUP_ROWS, **kwargs}
+        df.to_parquet(target, index=False, **kwargs)
         return
     if suffix in ARROW_SUFFIXES:
         import pyarrow as pa
 
         # No index, as for Parquet, and the streamed writer's batches: both give the
         # same bytes (a stored RangeIndex would read back the same anyway).
+        if not len(df.columns):
+            # Rows without columns: only pandas' stored index keeps their count.
+            # Built the same way as streamed output builds it, for the same bytes.
+            pd.DataFrame(index=range(len(df))).to_feather(target, **kwargs)
+            return
         table = pa.Table.from_pandas(df, preserve_index=False)
         if kwargs:
             import pyarrow.feather as feather
