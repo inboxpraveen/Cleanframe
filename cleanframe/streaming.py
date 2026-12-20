@@ -700,13 +700,18 @@ def _commit(
             with contextlib.suppress(OSError):
                 if backup is not None:
                     os.replace(backup, q_path)
+                    backup = None  # restored
                 else:
                     q_path.unlink()
+        if backup is not None:  # could not be put back: keep it, and say where
+            raise OSError(
+                f"could not move the output into place, and the previous quarantine "
+                f"is kept as {backup}"
+            ) from None
         raise
-    finally:
-        if backup is not None:
-            with contextlib.suppress(OSError):
-                backup.unlink()
+    if backup is not None:
+        with contextlib.suppress(OSError):
+            backup.unlink()
 
 
 def stream_apply(

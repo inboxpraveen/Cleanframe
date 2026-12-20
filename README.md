@@ -192,7 +192,7 @@ Fail a pull request when a data file drifts from its committed recipe:
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: inboxpraveen/Cleanframe/action@v0.8.0
+- uses: inboxpraveen/Cleanframe/action@v0.8.1
   with:
     files: data/incoming/*.csv
     recipe: recipes/customer.recipe.yaml
