@@ -260,8 +260,7 @@ def test_streaming_typed_input_matches_whole_file_replay(tmp_path, recipe_path, 
             recipe_path, src, out, chunksize=chunksize, quarantine_path=held, check_drift=False
         )
         pd.testing.assert_frame_equal(cf.read_frame(out), cf.read_frame(ref))
-        if out_ext in (".csv", ".jsonl", ".csv.gz"):
-            assert out.read_bytes() == ref.read_bytes()
+        assert out.read_bytes() == ref.read_bytes(), (kind, out_ext, chunksize)
         assert summary.rows_out == len(whole.dataframe)
         assert summary.rows_quarantined == len(whole.quarantine) == len(cf.read_frame(held))
     assert not list(tmp_path.glob(".cf-*"))  # no staging files or Arrow segments left
@@ -715,3 +714,157 @@ def test_sampled_plan_reports_a_bad_row_without_reading_the_whole_file(tmp_path,
     monkeypatch.setattr(api, "_as_frame", guarded)
     with pytest.raises(CleanFrameError, match="has 3 fields"):
         cf.clean(str(src), sample_rows=100)
+
+
+# ---------------------------------------------------------------------------
+# 0.8.1: byte-identical columnar output, IPC streams, commits, sampled advice
+# ---------------------------------------------------------------------------
+def _same_bytes_every_chunksize(src: Path, outs=(".feather", ".parquet"), chunksizes=(1, 2, 3, 100), recipe=None):
+    recipe = recipe or cf.clean(src).recipe
+    whole = cf.apply_recipe(src, recipe, check_drift=False).dataframe
+    for ext in outs:
+        ref = cf.write_frame(whole, src.parent / f"ref{ext}", overwrite=True)
+        for k in chunksizes:
+            out = src.parent / f"s{k}{ext}"
+            cf.stream_apply(recipe, src, out, chunksize=k, check_drift=False, overwrite=True)
+            assert out.read_bytes() == ref.read_bytes(), (src.name, ext, k)
+
+
+@needs_arrow
+def test_columnar_output_cuts_row_groups_and_batches_where_a_whole_write_does(tmp_path):
+    n = 140_000  # more than two Feather batches (64Ki rows) and one row group (128Ki)
+    df = pd.DataFrame({"id": range(n), "s": [f" v{i % 97} " for i in range(n)]})
+    src = tmp_path / "big.parquet"
+    df.to_parquet(src, index=False)
+    _same_bytes_every_chunksize(src, chunksizes=(50_000, 65_537, 200_000), recipe=PASS)
+    import pyarrow.parquet as pq
+
+    assert [pq.ParquetFile(tmp_path / "s50000.parquet").metadata.row_group(i).num_rows for i in range(2)] == [131072, 8928]
+
+
+@needs_arrow
+def test_feather_bytes_do_not_depend_on_null_slots_or_struct_layout(tmp_path):
+    df = pd.DataFrame({
+        "i": pd.array([1, None, 3, None, 5], dtype="Int64"),
+        "f": [1.5, None, None, 2.0, 3.0],
+        "d": pd.to_datetime(["2024-01-01", None, "2024-01-03", None, "2024-01-05"]),
+        "b": pd.array([True, None, False, None, True], dtype="boolean"),
+        "s": ["a", None, "c", None, "e"],
+    })
+    src = tmp_path / "n.parquet"
+    df.to_parquet(src, index=False)
+    _same_bytes_every_chunksize(src)
+    nested = tmp_path / "nested.jsonl"
+    nested.write_text(
+        '{"id":1,"m":{"b":1,"a":2,"n":{"y":1,"x":2}},"l":[{"q":1,"p":2}]}\n'
+        '{"id":2,"m":{"a":3,"c":4,"n":null},"l":[{"r":1}]}\n'
+        '{"id":3,"m":null,"l":null}\n'
+        '{"id":4,"m":{"b":7,"n":{"z":1}},"l":[]}\n'
+    )
+    _same_bytes_every_chunksize(nested)
+    # A null struct's fields read back as null, so its numbers stay numbers.
+    cf.write_frame(cf.read_frame(nested), tmp_path / "w.feather", overwrite=True)
+    assert pd.read_feather(tmp_path / "w.feather")["m"][2] is None
+
+
+def test_jsonl_of_empty_objects_streams_like_a_whole_write(tmp_path):
+    src = tmp_path / "e.jsonl"
+    src.write_text("{}\n{}\n{}\n")
+    _same_bytes_every_chunksize(src, outs=(".jsonl", ".csv"))
+
+
+@needs_arrow
+def test_arrow_ipc_stream_format_reads_plans_and_streams(tmp_path):
+    import pyarrow as pa
+
+    df = pd.DataFrame({"a": [1.0, 2.0, None, 4.0, 5.0], "s": [" x", "y ", None, "z", "w"],
+                       "c": pd.Categorical(list("ababa"))})
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    stream = tmp_path / "s.arrow"
+    with pa.OSFile(str(stream), "wb") as fh, pa.ipc.new_stream(fh, table.schema) as w:
+        for batch in table.to_batches(max_chunksize=2):
+            w.write_batch(batch)
+    fileformat = tmp_path / "f.arrow"
+    df.to_feather(fileformat)
+    for kw in ({}, {"columns": ["s", "a"]}, {"nrows": 3}):
+        pd.testing.assert_frame_equal(cf.read_frame(stream, **kw), cf.read_frame(fileformat, **kw))
+    pd.testing.assert_frame_equal(cf.clean(stream).dataframe, cf.clean(fileformat).dataframe)
+    sampled = cf.clean(stream, sample_rows=2)
+    assert len(sampled.dataframe) == 2
+    assert len(cf.apply_recipe(stream, sampled.recipe).dataframe) == 5
+    _same_bytes_every_chunksize(stream, outs=(".csv", ".jsonl", ".feather", ".parquet"))
+    empty = tmp_path / "empty.arrow"
+    with pa.OSFile(str(empty), "wb") as fh, pa.ipc.new_stream(fh, table.schema):
+        pass
+    assert cf.read_frame(empty).shape == (0, 3)
+    junk = tmp_path / "junk.arrow"
+    junk.write_bytes(b"not arrow at all")
+    with pytest.raises(CleanFrameError, match="not an Arrow IPC file"):
+        cf.read_frame(junk)
+
+
+@needs_arrow
+def test_categories_are_joined_row_group_by_row_group_as_a_whole_read_joins_them(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    parts = [pd.Categorical(["b", "a"]), pd.Categorical(["c", "a", None]), pd.Categorical([None], categories=["q"])]
+    tables = [pa.Table.from_pandas(pd.DataFrame({"c": p}), preserve_index=False) for p in parts]
+    src = tmp_path / "cat.parquet"
+    with pq.ParquetWriter(str(src), tables[0].schema) as w:
+        for t in tables:
+            w.write_table(t)
+    from cleanframe._stream_io import TypedSource
+
+    source = TypedSource(src, {}, 2)
+    whole = pd.read_parquet(src)["c"].dtype
+    assert list(source._whole_category("c").categories) == list(whole.categories)
+    _same_bytes_every_chunksize(src, outs=(".csv", ".parquet", ".feather"))
+
+
+def test_a_failed_output_move_puts_the_previous_quarantine_back(tmp_path, monkeypatch):
+    src = tmp_path / "in.csv"
+    src.write_text("email\nok@example.com\nnot-an-email\n")
+    recipe = {"version": 1, "columns": [{"source": "email", "ops": ["normalize_email"]}],
+              "validate": [{"column": "email", "check": "valid_email", "on_fail": "quarantine"}]}
+    out, held = tmp_path / "out.csv", tmp_path / "held.csv"
+    out.write_text("old output\n")
+    held.write_text("old quarantine\n")
+    import cleanframe.streaming as streaming
+
+    real = streaming.os.replace
+
+    def fail_on_output(a, b):
+        if Path(b) == out:
+            raise PermissionError("locked by another program")
+        return real(a, b)
+
+    monkeypatch.setattr(streaming.os, "replace", fail_on_output)
+    with pytest.raises(OutputError, match="locked"):
+        cf.stream_apply(recipe, src, out, chunksize=1, quarantine_path=held, overwrite=True, check_drift=False)
+    assert out.read_text() == "old output\n"
+    assert held.read_text() == "old quarantine\n"
+    assert not list(tmp_path.glob(".cf-*"))
+    held.unlink()  # no earlier quarantine: none is left behind either
+    with pytest.raises(OutputError):
+        cf.stream_apply(recipe, src, out, chunksize=1, quarantine_path=held, overwrite=True, check_drift=False)
+    assert not held.exists()
+
+
+def test_sampled_planning_gives_the_whole_file_advice_once(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Quarterly sales report"])
+    ws.append(["id", "name", "amount"])
+    for i in range(30):
+        ws.append([i, f"n{i}", i * 1.5])
+    ws.merge_cells("A1:C1")
+    book = tmp_path / "t.xlsx"
+    wb.save(book)
+    csv = tmp_path / "s.csv"
+    csv.write_text("a,b\n1,x\n2,y\n3,z\n4\n")
+    for path, needle in ((book, "title row"), (book, "merged range"), (csv, "fewer fields")):
+        with pytest.warns(cf.CleanFrameWarning) as caught:
+            cf.clean(str(path), sample_rows=2)
+        assert sum(needle in str(w.message) for w in caught) == 1, (path.name, needle)

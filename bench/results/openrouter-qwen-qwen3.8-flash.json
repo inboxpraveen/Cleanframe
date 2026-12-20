@@ -11,9 +11,9 @@
     "split": "public",
     "file": "public.yaml",
     "sha256": "b018fd41383b0e4b26e7cd3ac6d3ab5fe3b60ab6540bb425045acde6697e3342",
-    "scenarios_run": 10,
+    "scenarios_run": 60,
     "scenarios_total": 60,
-    "questions_intended": 67
+    "questions_intended": 299
   },
   "settings": {
     "mode": "review",
@@ -24,32 +24,32 @@
     "llm_fallback": false
   },
   "environment": {
-    "cleanframe": "0.5.1",
+    "cleanframe": "0.8.0",
     "python": "3.13.9",
     "pandas": "2.3.3"
   },
-  "date": "2026-10-25T19:05:43Z",
-  "complete": false,
+  "date": "2026-12-20T03:32:18Z",
+  "complete": true,
   "errors": [],
   "metrics": {
     "overall": {
-      "questions": 67,
-      "answered": 67,
+      "questions": 299,
+      "answered": 299,
       "answer_rate": 1.0,
-      "accuracy": 0.835820895522388,
-      "accuracy_micro": 0.835820895522388,
+      "accuracy": 0.9788557213930349,
+      "accuracy_micro": 0.9431438127090301,
       "safe_apply_precision": 1.0,
-      "applied": 20,
+      "applied": 121,
       "applied_wrong": 0,
-      "coverage": 0.40816326530612246,
-      "coverage_micro": 0.40816326530612246,
-      "ece": 0.10806573134328341,
-      "brier": 0.09213755584489552,
-      "majority_floor": 0.26865671641791045,
+      "coverage": 0.7684668989547039,
+      "coverage_micro": 0.7423312883435583,
+      "ece": 0.018751244147157974,
+      "brier": 0.053148765467117054,
+      "majority_floor": 0.5330493324580334,
       "ci95": {
         "accuracy": [
-          0.7241,
-          0.9481
+          0.965,
+          0.9919
         ],
         "safe_apply_precision": [
           1.0,
@@ -59,73 +59,127 @@
     },
     "families": {
       "category_alias": {
-        "questions": 67,
-        "answered": 67,
-        "accuracy": 0.835820895522388,
-        "applied": 20,
+        "questions": 201,
+        "answered": 201,
+        "accuracy": 0.9154228855721394,
+        "applied": 48,
         "applied_wrong": 0,
         "safe_apply_precision": 1.0,
-        "gold_changes_data": 49,
-        "coverage": 0.40816326530612246,
-        "ece": 0.10806573134328341,
-        "brier": 0.09213755584489552,
-        "majority_floor": 0.26865671641791045
-      }
-    },
-    "difficulty": {
-      "easy": {
-        "questions": 18,
+        "gold_changes_data": 80,
+        "coverage": 0.6,
+        "ece": 0.04225561194029784,
+        "brier": 0.07426408395357215,
+        "majority_floor": 0.6019900497512438
+      },
+      "category_merge": {
+        "questions": 32,
+        "answered": 32,
+        "accuracy": 1.0,
+        "applied": 28,
+        "applied_wrong": 0,
+        "safe_apply_precision": 1.0,
+        "gold_changes_data": 28,
+        "coverage": 1.0,
+        "ece": 0.035624999999999796,
+        "brier": 0.0016062500000000013,
+        "majority_floor": 0.875
+      },
+      "null_token": {
+        "questions": 23,
+        "answered": 23,
         "accuracy": 1.0,
         "applied": 8,
         "applied_wrong": 0,
         "safe_apply_precision": 1.0,
-        "coverage": 0.6153846153846154
+        "gold_changes_data": 14,
+        "coverage": 0.5714285714285714,
+        "ece": 0.1430434782608695,
+        "brier": 0.03015217391304348,
+        "majority_floor": 0.6086956521739131
+      },
+      "schema_match": {
+        "questions": 43,
+        "answered": 43,
+        "accuracy": 1.0,
+        "applied": 37,
+        "applied_wrong": 0,
+        "safe_apply_precision": 1.0,
+        "gold_changes_data": 41,
+        "coverage": 0.9024390243902439,
+        "ece": 0.051860465116279265,
+        "brier": 0.005104651162790698,
+        "majority_floor": 0.046511627906976744
+      }
+    },
+    "difficulty": {
+      "easy": {
+        "questions": 59,
+        "accuracy": 0.9322033898305084,
+        "applied": 28,
+        "applied_wrong": 0,
+        "safe_apply_precision": 1.0,
+        "coverage": 0.8484848484848485
       },
       "hard": {
-        "questions": 19,
-        "accuracy": 0.8421052631578947,
-        "applied": 3,
+        "questions": 122,
+        "accuracy": 0.9672131147540983,
+        "applied": 30,
         "applied_wrong": 0,
         "safe_apply_precision": 1.0,
-        "coverage": 0.2727272727272727
+        "coverage": 0.6521739130434783
       },
       "standard": {
-        "questions": 30,
-        "accuracy": 0.7333333333333333,
-        "applied": 9,
+        "questions": 118,
+        "accuracy": 0.923728813559322,
+        "applied": 63,
         "applied_wrong": 0,
         "safe_apply_precision": 1.0,
-        "coverage": 0.36
+        "coverage": 0.75
       }
     }
   },
   "end_to_end": {
-    "cells_fixed": 36,
+    "cells_fixed": 369,
     "cells_corrupted": 0,
     "cells_other": 0,
-    "cells_fixable": 67,
+    "cells_fixable": 436,
     "by_family": {
       "category_alias": {
-        "cells_fixed": 36,
+        "cells_fixed": 85,
+        "cells_corrupted": 0,
+        "cells_other": 0
+      },
+      "category_merge": {
+        "cells_fixed": 37,
+        "cells_corrupted": 0,
+        "cells_other": 0
+      },
+      "null_token": {
+        "cells_fixed": 25,
+        "cells_corrupted": 0,
+        "cells_other": 0
+      },
+      "schema_match": {
+        "cells_fixed": 222,
         "cells_corrupted": 0,
         "cells_other": 0
       }
     },
     "reference_no_decision_model": {
-      "cells_fixed": 0,
-      "cells_corrupted": 0,
+      "cells_fixed": 68,
+      "cells_corrupted": 16,
       "cells_other": 0
     }
   },
   "operational": {
-    "requests": 13,
-    "latency_ms_p50": 59419.929,
-    "latency_ms_p95": 290186.691,
-    "input_tokens": 16134,
-    "output_tokens": 64910,
-    "cost_usd": 0.032825,
+    "requests": 88,
+    "latency_ms_p50": 8906.076,
+    "latency_ms_p95": 148108.132,
+    "input_tokens": 57261,
+    "output_tokens": 147381,
+    "cost_usd": 0.077858,
     "cost_source": "backend",
-    "cost_per_1k_decisions_usd": 0.489924,
+    "cost_per_1k_decisions_usd": 0.260395,
     "retried_requests": 0
   },
   "log": "openrouter-qwen-qwen3.8-flash.questions.jsonl"

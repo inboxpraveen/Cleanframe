@@ -108,6 +108,40 @@ def with_range_indexes(frame: pd.DataFrame, ranges: list[tuple[str, int, int]], 
     return frame
 
 
+@contextlib.contextmanager
+def ipc_batches(path: Path) -> Iterator[tuple[Any, Iterator[Any]] | None]:
+    """``(schema, record batches)`` of an Arrow IPC file, in file or stream format.
+
+    The file format (Feather v2) starts with ``ARROW1`` and the stream format (what
+    ``pyarrow.ipc.new_stream`` and Arrow Flight write) has no magic. Yields ``None``
+    for a Feather v1 file, which has no record batches and is read whole.
+    """
+    import pyarrow as pa
+
+    with open(path, "rb") as fh:
+        magic = fh.read(6)
+    if magic[:4] == b"FEA1":
+        yield None
+        return
+    source = pa.memory_map(str(path))
+    try:
+        try:
+            if magic == b"ARROW1":
+                reader = pa.ipc.open_file(source)
+                batches: Iterator[Any] = (reader.get_batch(i) for i in range(reader.num_record_batches))
+            else:
+                reader = pa.ipc.open_stream(source)
+                batches = iter(reader)
+        except pa.ArrowException as exc:
+            raise CleanFrameError(
+                f"Could not read {path.name}: it is not an Arrow IPC file (file or stream "
+                f"format) or a Feather file ({exc})."
+            ) from exc
+        yield reader.schema, batches
+    finally:
+        source.close()
+
+
 def arrow_to_pandas(table: Any) -> pd.DataFrame:
     """Convert like pandas' own Parquet and Feather readers do, keeping a stored index as columns."""
     try:
@@ -228,22 +262,18 @@ class TypedSource:
         from .dataio import columnar_column_names
 
         self._check_columns(columnar_column_names(self.path, self.suffix))
-        try:
-            source = pa.memory_map(str(self.path))
-            reader = pa.ipc.open_file(source)
-        except Exception as exc:  # noqa: BLE001 - IO boundary
-            raise CannotStream(
-                f"Could not open {self.path.name} as an Arrow IPC (Feather v2) file: {exc}. "
-                "Feather v1 files must be read whole with apply_recipe()."
-            ) from exc
-        with source:
-            if reader.num_record_batches == 0:
-                yield self._select(arrow_to_pandas(reader.schema.empty_table()))
-                return
+        with ipc_batches(self.path) as ipc:
+            if ipc is None:
+                raise CannotStream(
+                    f"{self.path.name} is a Feather v1 file, which has no record batches to "
+                    "read in chunks. Read it whole with apply_recipe() (CLI: drop --chunksize)."
+                )
+            schema, batches = ipc
             pending: list[Any] = []
             rows = 0
-            ranges = range_indexes(reader.schema)
+            ranges = range_indexes(schema)
             offset = 0
+            seen_batch = False
 
             def convert(batches: list[Any]) -> pd.DataFrame:
                 nonlocal offset
@@ -251,8 +281,8 @@ class TypedSource:
                 offset += sum(b.num_rows for b in batches)
                 return self._select(frame)
 
-            for i in range(reader.num_record_batches):
-                batch = reader.get_batch(i)
+            for batch in batches:
+                seen_batch = True
                 if self.columns is not None:
                     batch = batch.select(self.columns)
                 start = 0
@@ -266,6 +296,8 @@ class TypedSource:
                         pending, rows = [], 0
             if pending:
                 yield convert(pending)
+            elif not seen_batch:
+                yield self._select(arrow_to_pandas(schema.empty_table()))
 
     def _select(self, frame: pd.DataFrame) -> pd.DataFrame:
         frame = frame.reset_index(drop=True)
@@ -399,12 +431,42 @@ class TypedSource:
                 )
 
     def _whole_category(self, name: str) -> Any:
-        """The categorical dtype a whole-file read gives one column (its codes are small)."""
-        if self.suffix == ".parquet":
-            frame = pd.read_parquet(self.path, columns=[name])
-        else:
-            frame = pd.read_feather(self.path, columns=[name])
-        return frame[name].dtype
+        """The categorical dtype a whole-file read gives one column.
+
+        A whole read joins each row group's (or record batch's) dictionary in order
+        of first appearance. The same join runs here one piece at a time, on empty
+        slices that keep only the dictionary, so memory follows the number of
+        categories, not the number of rows.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from pandas.api.types import union_categoricals
+
+        def pieces() -> Iterator[Any]:
+            if self.suffix == ".parquet":
+                with contextlib.closing(pq.ParquetFile(self.path)) as parquet:
+                    for i in range(parquet.metadata.num_row_groups):
+                        yield parquet.read_row_group(i, columns=[name]).column(name)
+            else:
+                with ipc_batches(self.path) as ipc:
+                    for batch in ipc[1] if ipc is not None else ():
+                        yield batch.column(name)
+
+        parts: list[pd.Categorical] = []
+        ordered = False
+        for piece in pieces():
+            for chunk in getattr(piece, "chunks", [piece]):
+                if not pa.types.is_dictionary(chunk.type):
+                    continue
+                ordered = ordered or chunk.type.ordered
+                empty = arrow_to_pandas(pa.table({name: chunk.slice(0, 0)}))[name]
+                parts.append(pd.Categorical(empty, ordered=False))
+        if not parts:  # no rows anywhere: read the (empty) column as a whole read does
+            from .dataio import _read_columnar
+
+            return _read_columnar(self.path, self.suffix, [name], {})[name].dtype
+        joined = union_categoricals(parts, ignore_order=True)
+        return pd.CategoricalDtype(joined.categories, ordered=ordered)
 
     def scan(self) -> Iterator[pd.DataFrame]:
         """Pass 1: yield the selected rows while learning the whole-file types.
@@ -682,17 +744,22 @@ class JsonLinesChunkWriter(_TextWriter):
         return frame.to_json(orient="records", lines=True, force_ascii=False, date_format="iso")
 
     def write(self, frame: pd.DataFrame) -> None:
-        if len(frame):
+        if len(frame) and len(frame.columns):
             self._text.write(self._lines(frame))
         elif self._empty is None:
-            self._empty = frame
+            # No rows, or rows with no columns (a file of '{}' lines): pandas writes
+            # these once for the whole frame, not once per chunk; see close().
+            self._empty = frame.iloc[:0]
         self.chunks += 1
         self.rows += len(frame)
 
     def close(self) -> None:
-        if not self._closed and self.rows == 0 and self._empty is not None:
-            # What writing the whole (empty) result at once gives.
-            self._text.write(self._lines(self._empty))
+        if not self._closed and self._empty is not None and (
+            self.rows == 0 or not len(self._empty.columns)
+        ):
+            # What writing the whole result at once gives.
+            whole = self._empty if self.rows == 0 else pd.DataFrame(index=range(self.rows))
+            self._text.write(self._lines(whole))
         super().close()
 
 
@@ -771,7 +838,14 @@ class ArrowChunkWriter(ChunkWriter):
             for i, field in enumerate(unified):
                 if self.pa.types.is_null(field.type) and field.name in self._null_types:
                     unified = unified.set(i, field.with_type(self._null_types[field.name]))
-            return unified
+                elif _struct_inference_sorts(self.pa) and len(
+                    {str(s.field(field.name).type) for s in schemas if field.name in s.names}
+                ) > 1:
+                    # Chunks inferred different structs; joining them appends the
+                    # fields later chunks add. A whole-file write infers one struct
+                    # from every value, which this pyarrow does in name order.
+                    unified = unified.set(i, field.with_type(_by_name(self.pa, field.type)))
+            return _whole_pandas_metadata(unified, schemas)
         except (self.pa.ArrowInvalid, self.pa.ArrowTypeError) as exc:
             raise OutputError(
                 f"Cannot write {self.final.name}: a column's type differs between chunks "
@@ -814,17 +888,29 @@ class ArrowChunkWriter(ChunkWriter):
                 raise
         pending: list[Any] = []
         held = 0
+        parquet = self.suffix == ".parquet"
+        # Row groups (Parquet) and record batches (Feather) cut where a whole-file
+        # write cuts them, so the bytes match whatever the chunk size was.
+        unit = PARQUET_GROUP_ROWS if parquet else FEATHER_BATCH_ROWS
 
-        def flush() -> None:
+        def flush(final: bool) -> None:
             nonlocal pending, held
-            if pending:
-                out.write_table(self.pa.concat_tables(pending).combine_chunks())
-                pending, held = [], 0
+            if not pending:
+                return
+            table = self.pa.concat_tables(pending).combine_chunks()
+            n = held if final else held // unit * unit
+            if parquet:
+                out.write_table(table.slice(0, n), row_group_size=unit)
+            else:
+                write_ipc_batches(out, table.slice(0, n))
+            rest = table.slice(n)
+            pending, held = ([rest] if rest.num_rows else []), held - n
 
         try:
             wrote = False
             for seg, _ in self._segments:
-                with self.pa.memory_map(str(seg)) as source:
+                # Read into memory, not mapped: pending rows outlive the segment file.
+                with self.pa.OSFile(str(seg), "rb") as source:
                     reader = self.pa.ipc.open_file(source)
                     for i in range(reader.num_record_batches):
                         table = self.pa.Table.from_batches([reader.get_batch(i)]).cast(schema)
@@ -832,8 +918,8 @@ class ArrowChunkWriter(ChunkWriter):
                         held += table.num_rows
                         wrote = True
                         if held >= self.GROUP_ROWS:
-                            flush()
-                    flush()  # before the memory map closes: pending tables point into it
+                            flush(final=False)
+            flush(final=True)
             if not wrote:
                 out.write_table(schema.empty_table())
         finally:
@@ -852,6 +938,142 @@ class ArrowChunkWriter(ChunkWriter):
             with contextlib.suppress(OSError):
                 seg.unlink()
         self._segments = []
+
+
+def _whole_pandas_metadata(unified: Any, schemas: list[Any]) -> Any:
+    """The pandas metadata a whole-file write records, from the segments' own.
+
+    Joined schemas keep the first segment's metadata. A column with no value in that
+    segment was typed by pandas from nothing there (``"empty"``, or ``float64``
+    under pandas 3), so each column takes its entry from the first segment whose
+    Arrow type for it is the final one.
+    """
+    raw = (unified.metadata or {}).get(b"pandas")
+    if not raw:
+        return unified
+    doc = json.loads(raw)
+    docs = [
+        (s, json.loads(s.metadata[b"pandas"]))
+        for s in schemas
+        if s.metadata and b"pandas" in s.metadata
+    ]
+    changed = False
+    for i, entry in enumerate(doc.get("columns", [])):
+        name = entry.get("field_name")
+        if name not in unified.names:
+            continue
+        final = unified.field(name).type
+        for schema, other in docs:
+            if name in schema.names and schema.field(name).type.equals(final):
+                match = next((c for c in other.get("columns", []) if c.get("field_name") == name), None)
+                if match is not None and match != entry:
+                    doc["columns"][i] = match
+                    changed = True
+                break
+    if not changed:
+        return unified
+    return unified.with_metadata({**unified.metadata, b"pandas": json.dumps(doc).encode("utf8")})
+
+
+def _struct_inference_sorts(pa: Any) -> bool:
+    """Whether this pyarrow orders the fields of a struct inferred from dicts by name.
+
+    Some releases sort them; others keep the order the keys are first seen in, which
+    joining the chunks' schemas reproduces already.
+    """
+    return bool(pa.array([{"b": 1, "a": 2}]).type.field(0).name == "a")
+
+
+def _by_name(pa: Any, kind: Any) -> Any:
+    """``kind`` with the fields of every struct inside it in name order."""
+    if pa.types.is_struct(kind):
+        fields = sorted((kind.field(i) for i in range(kind.num_fields)), key=lambda f: f.name)
+        return pa.struct([f.with_type(_by_name(pa, f.type)) for f in fields])
+    if pa.types.is_list(kind):
+        return pa.list_(kind.value_field.with_type(_by_name(pa, kind.value_type)))
+    if pa.types.is_large_list(kind):
+        return pa.large_list(kind.value_field.with_type(_by_name(pa, kind.value_type)))
+    return kind
+
+
+#: Parquet row-group size for whole-file and streamed writes alike.
+PARQUET_GROUP_ROWS = 128 * 1024
+#: Record-batch size of a Feather write (pyarrow's ``write_feather`` default).
+FEATHER_BATCH_ROWS = 64 * 1024
+
+
+def write_ipc_batches(writer: Any, table: Any) -> None:
+    """Write ``table`` as Feather record batches of ``FEATHER_BATCH_ROWS`` rows.
+
+    Each batch is copied into buffers of its own first. Arrow writes a slice that
+    starts a buffer with the rest of that buffer's bytes, so without the copy the
+    file's bytes would depend on how the rows happened to be laid out in memory.
+    Whole-file and streamed writes both come through here and match byte for byte.
+    """
+    import pyarrow as pa
+
+    if table.num_rows == 0:
+        writer.write_table(table)
+        return
+    for start in range(0, table.num_rows, FEATHER_BATCH_ROWS):
+        part = table.slice(start, FEATHER_BATCH_ROWS)
+        columns = [_canonical(pa.concat_arrays(column.chunks)) for column in part.columns]
+        writer.write_batch(pa.RecordBatch.from_arrays(columns, schema=part.schema))
+
+
+def _canonical(array: Any) -> Any:
+    """One byte layout for equal values, whatever path built the array.
+
+    A struct's fields are null wherever the struct is (as Parquet stores them);
+    otherwise pandas reads a whole-file write's ``{"a": 2}`` back as ``2`` and a
+    streamed one's as ``2.0``.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if pa.types.is_struct(array.type):
+        fields = [array.type.field(i) for i in range(array.type.num_fields)]
+        children = array.flatten() if array.null_count else [array.field(i) for i in range(len(fields))]
+        mask = pc.is_null(array) if array.null_count else None
+        return pa.StructArray.from_arrays(
+            [_canonical(child) for child in children], fields=fields, mask=mask
+        )
+    return _zero_under_nulls(array)
+
+
+def _zero_under_nulls(array: Any) -> Any:
+    """Store zero (or false) beneath each null of a number, time or boolean column.
+
+    The bytes under a null mean nothing, but they differ by origin (NaN from pandas,
+    zero from a cast), and they are written to the file.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    kind = array.type
+    if not array.null_count:
+        return array
+    if pa.types.is_boolean(kind):
+        zero = pa.scalar(False)
+    elif pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_temporal(kind):
+        zero = pa.scalar(0, pa.int64()).cast(kind, safe=False)
+    else:
+        return array
+    if array.null_count == len(array):
+        return pa.nulls(len(array), kind)
+    filled = pc.fill_null(array, zero)
+    return pa.Array.from_buffers(
+        kind, len(array), [array.buffers()[0], filled.buffers()[1]], null_count=array.null_count
+    )
+
+
+def write_feather_file(table: Any, path: Path) -> None:
+    """A Feather (Arrow IPC file) with ``DataFrame.to_feather``'s default compression."""
+    import pyarrow as pa
+
+    options = pa.ipc.IpcWriteOptions(compression=_ipc_compression(pa))
+    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, table.schema, options=options) as out:
+        write_ipc_batches(out, table)
 
 
 def _ipc_compression(pa: Any) -> str | None:

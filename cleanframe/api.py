@@ -416,11 +416,19 @@ def clean(
             data = data.head(sample_rows)  # nrows= is refused for in-memory frames
         else:
             read_rows = sample_rows if nrows is None else min(nrows, sample_rows)
-    df, source, read_binding, read_notes = _read_input(
-        data, source, sheet=sheet, columns=columns, nrows=read_rows, skiprows=skiprows,
-        header_row=header_row, correct_format=correct_format, text=text, sep=sep, encoding=encoding,
-        warn=True, head_only=sample_rows is not None,
-    )
+    with warnings.catch_warnings(record=True) as read_warnings:
+        warnings.simplefilter("always")
+        df, source, read_binding, read_notes = _read_input(
+            data, source, sheet=sheet, columns=columns, nrows=read_rows, skiprows=skiprows,
+            header_row=header_row, correct_format=correct_format, text=text, sep=sep,
+            encoding=encoding, warn=True, head_only=sample_rows is not None,
+        )
+    # Re-emitted as raised, under the caller's filters. A sampled plan reads the file
+    # again for its whole-file types, and skips the advice already given here.
+    shown = set()
+    for w in read_warnings:
+        shown.add(str(w.message))
+        warnings.warn_explicit(w.message, w.category, w.filename, w.lineno, source=w.source)
     if sample_rows is not None:
         # The sample bounds planning only: replay must read the rows the caller asked for.
         if nrows is None:
@@ -475,7 +483,7 @@ def clean(
     if sample_rows is not None:
         recipe.meta["planned_on_rows"] = int(len(df))
         whole: Path | pd.DataFrame = whole_frame if whole_frame is not None else Path(data)
-        read_notes = [*read_notes, *_fingerprint_whole_file(recipe, whole)]
+        read_notes = [*read_notes, *_fingerprint_whole_file(recipe, whole, shown)]
 
     from ._util import DEFAULT_MAX_DIFF_CHANGES
 
@@ -503,7 +511,9 @@ def clean(
 _FITS_PLAN = {"int": {"int"}, "float": {"int", "float"}, "bool": {"bool"}}
 
 
-def _whole_file_shape(recipe: Recipe, data: Path | pd.DataFrame, sampled: int | None) -> dict:
+def _whole_file_shape(
+    recipe: Recipe, data: Path | pd.DataFrame, sampled: int | None, shown: frozenset[str] = frozenset()
+) -> dict:
     """The whole input's types, read as replay reads it: streamed when possible."""
     from ._stream_io import CannotStream
     from ._util import ensure_string_columns
@@ -529,12 +539,19 @@ def _whole_file_shape(recipe: Recipe, data: Path | pd.DataFrame, sampled: int | 
                     CleanFrameWarning,
                     stacklevel=4,
                 )
-        df, _ = _as_frame(data, None, **(recipe.read or {}))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            df, _ = _as_frame(data, None, **(recipe.read or {}))
+        for w in caught:
+            if str(w.message) not in shown:  # new advice from rows past the sample
+                warnings.warn_explicit(w.message, w.category, w.filename, w.lineno, source=w.source)
     fp = fingerprint_dataframe(df, sample_rows=sampled or DEFAULT_SAMPLE_ROWS)
     return {**fp, "kinds": {str(c): sorted(value_kinds(df[c])) for c in df.columns}}
 
 
-def _fingerprint_whole_file(recipe: Recipe, path: Path | pd.DataFrame) -> list[str]:
+def _fingerprint_whole_file(
+    recipe: Recipe, path: Path | pd.DataFrame, shown: set[str] | frozenset[str] = frozenset()
+) -> list[str]:
     """Point a sample-planned recipe's fingerprint at the whole file.
 
     The sample can miss what only later rows show. A blank that makes an integer
@@ -549,7 +566,7 @@ def _fingerprint_whole_file(recipe: Recipe, path: Path | pd.DataFrame) -> list[s
     fp = recipe.source_fingerprint
     if not fp:
         return []
-    whole = _whole_file_shape(recipe, path, int(fp.get("sampled_rows") or 0) or None)
+    whole = _whole_file_shape(recipe, path, int(fp.get("sampled_rows") or 0) or None, frozenset(shown))
     notes: list[str] = []
     unseen: list[str] = []
     recorded = fp.setdefault("dtypes", {})

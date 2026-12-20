@@ -897,11 +897,17 @@ def _rows_needed(nrows: int | None, skiprows) -> int | None:
     return None
 
 
-def _read_columnar_head(path: Path, suffix: str, wanted: list[str] | None, rows: int) -> pd.DataFrame:
-    """The first ``rows`` rows of a Parquet or Arrow file, reading no further."""
+def _read_columnar_head(
+    path: Path, suffix: str, wanted: list[str] | None, rows: int | None
+) -> pd.DataFrame:
+    """The first ``rows`` rows of a Parquet or Arrow file, reading no further.
+
+    ``rows=None`` reads an Arrow file to the end (how a stream-format file is read
+    whole: pandas reads only the IPC file format).
+    """
     import pyarrow as pa
 
-    from ._stream_io import arrow_to_pandas, range_indexes, with_range_indexes
+    from ._stream_io import arrow_to_pandas, ipc_batches, range_indexes, with_range_indexes
 
     batches: list[Any] = []
     have = 0
@@ -911,7 +917,8 @@ def _read_columnar_head(path: Path, suffix: str, wanted: list[str] | None, rows:
         with pq.ParquetFile(path) as parquet:
             schema = parquet.schema_arrow
             for batch in parquet.iter_batches(
-                batch_size=max(1, min(rows, 65_536)), columns=wanted, use_pandas_metadata=True
+                batch_size=max(1, min(rows or 65_536, 65_536)), columns=wanted,
+                use_pandas_metadata=True,
             ):
                 batches.append(batch)
                 have += batch.num_rows
@@ -922,22 +929,26 @@ def _read_columnar_head(path: Path, suffix: str, wanted: list[str] | None, rows:
                 schema = batches[0].schema
             table = pa.Table.from_batches(batches, schema=schema) if batches else None
     else:
-        with pa.memory_map(str(path)) as source:
-            try:
-                reader = pa.ipc.open_file(source)
-            except pa.ArrowInvalid:  # Feather v1 has no record batches to read a few of
+        with ipc_batches(path) as ipc:
+            if ipc is None:  # Feather v1 has no record batches to read a few of
                 return _read_columnar(path, suffix, wanted, {})
-            ranges = range_indexes(reader.schema)
-            for i in range(reader.num_record_batches):
-                batch = reader.get_batch(i)
+            schema, ipc_iter = ipc
+            ranges = range_indexes(schema)
+            for batch in ipc_iter:
                 batches.append(batch.select(wanted) if wanted else batch)
                 have += batch.num_rows
-                if have >= rows:
+                if have is not None and rows is not None and have >= rows:
                     break
-            table = pa.Table.from_batches(batches) if batches else None
+            if batches:
+                table = pa.Table.from_batches(batches)
+            elif rows is None:  # a stream with no batches: read whole as an empty table
+                table = schema.empty_table()
+                table = table.select(wanted) if wanted else table
+            else:
+                table = None
     if table is None:
         return _read_columnar(path, suffix, wanted, {})
-    df = with_range_indexes(arrow_to_pandas(table.slice(0, rows)), ranges, 0)
+    df = with_range_indexes(arrow_to_pandas(table if rows is None else table.slice(0, rows)), ranges, 0)
     return df[wanted] if wanted else df
 
 
@@ -961,6 +972,13 @@ def _read_columnar(path: Path, suffix: str, columns, kwargs: dict) -> pd.DataFra
 
     if suffix == ".parquet":
         df = pd.read_parquet(path, columns=wanted, **kwargs)
+    elif _ipc_stream_format(path):
+        if kwargs:
+            raise CleanFrameError(
+                f"{path.name} is in the Arrow IPC stream format, which takes no reader "
+                f"options; got {sorted(kwargs)}."
+            )
+        return _read_columnar_head(path, suffix, wanted, None)
     else:
         df = pd.read_feather(path, columns=wanted, **kwargs)
     df = index_as_columns(df)
@@ -968,19 +986,26 @@ def _read_columnar(path: Path, suffix: str, columns, kwargs: dict) -> pd.DataFra
     return df[wanted] if wanted else df
 
 
+def _ipc_stream_format(path: Path) -> bool:
+    """An Arrow file in the IPC stream format (neither ``ARROW1`` nor Feather v1)."""
+    with open(path, "rb") as fh:
+        magic = fh.read(6)
+    return magic != b"ARROW1" and magic[:4] != b"FEA1"
+
+
 def columnar_column_names(path: Path, suffix: str) -> list[str]:
     """Column names of a Parquet or Arrow file, read from its schema alone."""
-    import pyarrow as pa
 
     if suffix == ".parquet":
         import pyarrow.parquet as pq
 
         schema = pq.read_schema(path)
     else:
-        try:
-            with pa.memory_map(str(path)) as source:
-                schema = pa.ipc.open_file(source).schema
-        except pa.ArrowInvalid:  # Feather v1
+        from ._stream_io import ipc_batches
+
+        with ipc_batches(path) as ipc:
+            schema = ipc[0] if ipc is not None else None
+        if schema is None:  # Feather v1
             import pyarrow.feather as feather
 
             schema = feather.read_table(str(path)).schema
@@ -1139,11 +1164,14 @@ def _read_frame(
             df = pd.read_excel(path, sheet_name=sheet, **xl_kwargs)
             if isinstance(df, dict):
                 raise CleanFrameError("sheet must select a single sheet (a name or index).")
-            if header_row is None and nrows is None:
+            # A sample read (head_only) plans for the whole sheet, so it gets the
+            # whole-sheet advice too; these checks are bounded.
+            whole = nrows is None or head_only
+            if header_row is None and whole:
                 _warn_excel_title_rows(path, sheet, df)
             if skiprows is None:
                 _warn_repeated_header(path, df)
-            if nrows is None:
+            if whole:
                 names = excel_sheet_names(path)
                 _warn_excel_structure(path, [names[sheet] if isinstance(sheet, int) else sheet])
             return df
@@ -1218,7 +1246,7 @@ def _read_frame(
             raise CleanFrameError(
                 f"Could not parse {path.name}: {type(exc).__name__}: {_detail(exc)}.{hint}"
             ) from exc
-        if nrows is None:
+        if nrows is None or head_only:
             _warn_csv_shape(path, kwargs["encoding"], kwargs.get("sep"), blank_lines)
         if skiprows is None:
             _warn_repeated_header(path, df)
@@ -1271,10 +1299,25 @@ def _write_dispatch(
     member: str = "",
 ) -> None:
     if suffix == ".parquet":
-        df.to_parquet(target, index=False, **kwargs)
+        from ._stream_io import PARQUET_GROUP_ROWS
+
+        # Streamed writes use the same row groups, so both give the same bytes.
+        df.to_parquet(target, index=False, **{"row_group_size": PARQUET_GROUP_ROWS, **kwargs})
         return
     if suffix in ARROW_SUFFIXES:
-        df.reset_index(drop=True).to_feather(target, **kwargs)
+        import pyarrow as pa
+
+        # No index, as for Parquet, and the streamed writer's batches: both give the
+        # same bytes (a stored RangeIndex would read back the same anyway).
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        if kwargs:
+            import pyarrow.feather as feather
+
+            feather.write_feather(table, str(target), **kwargs)
+        else:
+            from ._stream_io import write_feather_file
+
+            write_feather_file(table, target)
         return
     if compression is not None:
         # One compressed stream, so the bytes do not depend on a temporary file name.
