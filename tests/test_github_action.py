@@ -551,7 +551,9 @@ def test_install_never_imports_from_the_repository_under_test(summary, tmp_path,
         proc = subprocess.run(
             [sys.executable, *flags, "--help"], cwd=tmp_path, capture_output=True, check=False
         )
-        assert proc.returncode == 0 and b"PLANTED" not in proc.stdout + proc.stderr
+        assert b"PLANTED" not in proc.stdout + proc.stderr
+        # An environment made by uv has no pip; not finding the planted one is the point.
+        assert proc.returncode == 0 or b"No module named pip" in proc.stderr
 
 
 def test_a_file_name_with_brackets_is_not_a_pattern(summary, tmp_path, monkeypatch):
