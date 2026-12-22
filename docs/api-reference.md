@@ -284,8 +284,13 @@ Formats follow the file name. Reading accepts `.csv`/`.tsv`/`.txt`/`.dat`,
 CSV and JSON may be compressed: `orders.csv.gz`, `.bz2`, `.xz`, `.zst` (needs
 `zstandard` before Python 3.14) or `.zip` (one data file; macOS `__MACOSX` entries are
 ignored, and `export.zip` takes its format from the file inside). Writing accepts the
-same formats except legacy `.xls`. Compressed output is reproducible byte for byte
-(gzip headers carry no timestamp), and JSON output writes datetimes as ISO 8601 text.
+same formats except `.xls` and `.xlsm`. Compressed output is reproducible byte for byte
+(gzip headers carry no timestamp), and JSON output writes datetimes as ISO 8601 text and
+at most 15 decimals. CSV, Parquet and Feather keep every digit.
+
+A whole number above 2^53 in a column with blanks reads as `Int64`, because a float would
+change its last digits. Smaller numbers beside blanks read as `float64`, as pandas does.
+`parse_number` always returns `float64`: keep long IDs as text or `Int64` instead of parsing them.
 
 ```python
 cf.read_frame("data.parquet")

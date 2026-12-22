@@ -47,7 +47,7 @@ from ._textparse import (
     normalize_unicode_text,
     title_case_text,
 )
-from ._util import is_pure_string, map_pure, safe_compile_regex
+from ._util import holds_large_ints, is_pure_string, map_pure, safe_compile_regex
 from .errors import OpError, RecipeError
 from .types import Op
 
@@ -318,6 +318,8 @@ def _map_text(series, fn):
             dtype=object,
             name=series.name,
         )
+    if holds_large_ints(series):
+        return series  # no text in it, and Series.map would round the numbers
     return series.map(lambda v: fn(v) if isinstance(v, str) else v)
 
 
@@ -625,7 +627,8 @@ def _fill_needs_object(dtype, value):
     """True when pandas stores ``value`` in a column of ``dtype`` by turning it into object.
 
     That is ``''`` or ``True`` into a float column, ``0`` into text or dates, ``'unknown'``
-    into dates. Other extension dtypes (``Int64``, ``category``) refuse instead, as before.
+    into dates, and a fraction or text into ``Int64``. Other extension dtypes (``category``)
+    refuse instead, as before.
     """
     if isinstance(dtype, pd.StringDtype):
         return not isinstance(value, str)
@@ -633,6 +636,9 @@ def _fill_needs_object(dtype, value):
         if isinstance(value, datetime.datetime):
             return value.tzinfo is None
         return _parse_text(value, pd.Timestamp) is None
+    if str(dtype) == "Int64":
+        whole = isinstance(value, (int, float, np.number)) and not isinstance(value, bool)
+        return not (whole and float(value).is_integer() and abs(value) < 2**63)
     if not isinstance(dtype, np.dtype) or dtype.kind in "bO":
         return False
     if isinstance(value, (bool, np.bool_)):
@@ -661,7 +667,13 @@ def _fill_missing(series, value):
     """
     missing_value = value is None or (isinstance(value, float) and value != value)
     if not missing_value and series.isna().any() and _fill_needs_object(series.dtype, value):
+        whole = str(series.dtype) == "Int64"
+        missing = series.isna()
         series = series.astype(object)
+        if whole:
+            # Set in place: pandas < 3 would make fillna's result one float type again.
+            series[missing] = value
+            return series
     return series.fillna(value)
 
 

@@ -7,6 +7,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] (2026-12-22)
+
+A recipe written by 0.8.1 replays without re-planning. Some output changes on replay
+because the old value was wrong: see "Check before upgrading".
+
+### Check before upgrading
+
+- `result.dataframe` and `result.quarantine` keep the index of a DataFrame you pass in.
+  Before, they always had row positions. `diff.row_id` still holds positions, so read a
+  source row with `df.iloc[row_id]`. Files and default indexes are unaffected.
+- Cleaned text in a `string` or Arrow text column keeps that dtype instead of becoming
+  `object`.
+- `parse_number` returns a missing, counted value for amounts with a scale (`$1.5M`,
+  `500K`, `5 lakh`, `50¢`) and for footnoted numbers (`$500¹`), which it read as `1.5`,
+  `500`, `5`, `50` and `5001`. `₹500/-` and `€5,-` are now positive, and `Rs.500` is
+  500, not 0.5.
+- `normalize_phone` drops the bracketed zero in `+44 (0)20 …`, adds the country code to
+  a local number that happens to start with it, and returns a missing value for a cell
+  holding two numbers.
+- `cast: int` is exact for `Decimal` and NumPy integers above 2^53.
+- Whole numbers above 2^53 in a column with blanks are read as `Int64` instead of a rounded
+  float. CSV floats are read to the last digit; pandas' default parser is off by one there
+  for some values.
+- Output named `.xlsm` is refused, and a cleaned workbook must be named `.xlsx`: the bytes
+  written were never a valid `.xlsm`, `.csv` or anything else.
+
+### Added
+
+- Repair a recipe after its source changed: `suggest_update(..., accept=[...],
+  renames={...})` and `cleanframe suggest --update --accept KIND[:COLUMN] --rename
+  OLD=NEW`. New columns are planned with the local rules, missing ones are removed with
+  their checks, and new types, blank columns, blank shares and category spellings are
+  recorded. Only what you name is approved, other columns and hand edits stay, and no
+  model is called.
+- Replay now stops on a column that has gone entirely blank, and reports a higher share
+  of blanks and new spellings of a known category (`PUNE.` for `Pune`), for whole and
+  streamed files. This needs the blank shares a 0.9.0 recipe records; an older recipe
+  behaves as before until you add them with `suggest --update --accept null_rate_change`.
+- `QualityGate(max_null_increase=…)`, `apply --max-null-increase` and the Action input
+  `max-null-increase` fail a batch in which a column's blank share rose too far.
+- `write_frame` warns when a named index would not be written.
+- Amounts grouped with a space or an apostrophe (`1 234,56 €`, `1'234.50`) are parsed.
+- Saving a workbook warns when quarantined rows were not saved, with the count per sheet.
+
+### Changed
+
+- Column names in other scripts and with accents keep their letters when planned:
+  `Größe` becomes `größe`, not `gr_e`.
+- Whole numbers in a column planned as decimals are reported instead of stopping replay.
+- `max_tokens_budget` covers `decide=` as well as `llm=`, and is shared by all sheets of
+  a workbook.
+- Decision answers whose probabilities add up to less than 1 are no longer scaled up, so
+  fewer unsure answers are applied.
+- Prompts are shorter on wide files: about 40% for `llm=` and 55% for `decide=` on a
+  40-column file with long names.
+- Output and quarantine names are checked before any work starts, and the quarantine file is
+  written before the cleaned one.
+- Streaming uses about a quarter less CPU time. Values repeated across chunks are parsed
+  once, and `title_case` is several times faster.
+
+### Fixed
+
+- Planning no longer changes columns because of a fragment of their name. `cancelled_at`,
+  `hotel_id`, `contact_name` and `phone_type` were treated as phone numbers and
+  `Mailing Address` as an email.
+- Planning leaves these as they are: signed coordinates and accounting negatives (read as
+  phone numbers), `5M` followers and `4G` networks (read as metres and grams), version
+  and part numbers (read as dates), `NA` beside `EMEA` and `APAC`, and usernames.
+- One malformed amount (`$12,34`) no longer switches the whole column to European
+  decimals, which divided every other amount by 1,000.
+- Categories that differ in non-Latin letters, accents, comparisons, fractions, stars or
+  symbols are no longer merged (`> 30 days` and `< 30 days`, `Склад 1 Москва` and
+  `Склад 1 Казань`), nor are short labels (`Hepatitis A` and `Hepatitis B`).
+- Day/month order is decided from the whole column. A file sorted by date showed no day
+  above 12 in the planning sample and could be read the wrong way round.
+- Birth dates such as `15/02/65` are reported instead of becoming 2065, and bare numbers
+  in a column of mixed units are reported instead of taking the target unit.
+- A currency column created by planning no longer collides with an existing column.
+- `infer_schema` bounds such as `1e-05` and infinities no longer make the plan fail.
+- Categorical unit columns, Arrow decimals with nulls and list cells no longer stop
+  `clean`.
+- The near-duplicate scan of a column of long text took 20 s and more for 200 rows.
+- Exported code matches replay for `to_na` with no tokens or exact case, for mixed text
+  and number columns, and for missing phone numbers in text dtypes.
+- A model's reply can no longer limit the rows replay reads or replace the drift
+  fingerprint, and a step with a parameter that does not exist is dropped instead of
+  running with defaults.
+- A cut-off `.zst` file was read as a shorter file. It is an error now, and files with
+  several frames are read to the end.
+- Streamed `round`, `fill_na`, `normalize_values` and `on_fail: null` could write whole
+  numbers in one chunk and decimals in the next. They match a whole-file run or refuse.
+- Streaming reports a changed number format in `string` and `category` columns.
+- One column of a large CSV could come back part numbers, part text.
+- Trailing delimiters are accepted on any CSV row, not only from the first one.
+- JSON output no longer turns `1.23e-12` into `0.0`.
+- `on_fail: null` and exported code no longer round large IDs, and exported
+  `normalize_values` gives numbers the same type as replay.
+- On Linux and macOS output files were readable by their owner only. They get normal
+  permissions, and a replaced file keeps its own.
+- The exit code survives a closed pipe (`cleanframe apply … | head`), and damaged input
+  gives a `CleanFrameError` that names the file and leaves no output.
+- `generate_code(func_name=…)` refuses a name the generated module uses, such as `pd`.
+
+### Security and privacy
+
+- API keys never appear in warnings, errors or recipes. Decision requests refuse
+  redirects and URLs with credentials, and a delivered request is not sent twice.
+- Under `metadata` exposure, a file that seems to have no header row is not sent, and a
+  schema's allowed values are sent as a count. Under `sample`, emails and phone numbers
+  inside text values are redacted, and the warning that values were sent also appears
+  when the call failed.
+- The GitHub Action installs CleanFrame with Python's isolated mode, so files in the
+  checked-out repository cannot run during the install.
+- `--no-plugins` also covers ops that a recipe names.
+
 ## [0.8.1] (2026-12-20)
 
 ### Added

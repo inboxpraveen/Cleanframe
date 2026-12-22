@@ -342,6 +342,53 @@ def test_an_export_cannot_be_named_like_something_it_uses(name):
     assert namespace["clean_orders"](pd.DataFrame({"a": ["$5"]}))["a"].tolist() == [5.0]
 
 
+BIG = 9007199254740993
+
+
+def _both(recipe, frame):
+    namespace: dict = {}
+    exec(cf.generate_code(recipe), namespace)
+    return cf.execute(recipe, frame).dataframe, namespace["clean"](frame)
+
+
+@pytest.mark.parametrize("op", [
+    "strip_whitespace", {"replace": {"pattern": "a", "repl": "b"}}, "to_na", {"remove_symbols": {"symbols": ["$"]}},
+    "normalize_email", "normalize_phone", {"normalize_values": {"map": {"x": "y"}}},
+])
+def test_export_keeps_large_nullable_ids_like_replay(op):
+    frame = pd.DataFrame({"id": pd.array([BIG, None, 5], dtype="Int64")})
+    ran, exported = _both(cf.Recipe.from_dict({"columns": {"id": {"ops": [op]}}}), frame)
+    pd.testing.assert_frame_equal(ran, exported)
+    assert str(BIG) in str(ran["id"].tolist()[0])
+
+
+@pytest.mark.parametrize("rows", [3, 2500])
+@pytest.mark.parametrize("fails", [True, False])
+@pytest.mark.parametrize("big", [BIG, 7])
+def test_blanking_failed_cells_keeps_ids_exact_everywhere(tmp_path, rows, fails, big):
+    values = [big, -1 if fails else 1, *range(3, rows + 1)]
+    frame = pd.DataFrame({"id": values})
+    recipe = cf.Recipe.from_dict({
+        "columns": {"id": {}}, "validate": [{"column": "id", "check": ">= 0", "on_fail": "null"}],
+    })
+    ran, exported = _both(recipe, frame)
+    pd.testing.assert_frame_equal(ran, exported)
+    assert int(ran["id"].iloc[0]) == big and ran["id"].isna().sum() == int(fails)
+    source, whole, streamed = (tmp_path / n for n in ("in.csv", "whole.csv", "streamed.csv"))
+    frame.to_csv(source, index=False)
+    cf.apply_recipe(source, recipe, check_drift=False).dataframe.to_csv(whole, index=False)
+    for size in (1, 2, 1000) if rows < 10 else (700,):
+        cf.stream_apply(recipe, source, streamed, chunksize=size, check_drift=False, overwrite=True)
+        assert streamed.read_bytes().split() == whole.read_bytes().split()
+
+
+@pytest.mark.parametrize("rows", [100, 2500])
+def test_text_mapped_to_numbers_has_one_type_in_replay_and_export(rows):
+    recipe = cf.Recipe.from_dict({"columns": {"a": {"ops": [
+        {"normalize_values": {"map": {"low": 1, "high": 2}}}]}}})
+    pd.testing.assert_frame_equal(*_both(recipe, pd.DataFrame({"a": ["low", "high"] * (rows // 2)}, dtype=object)))
+
+
 # -- speed ------------------------------------------------------------------------
 def test_free_text_does_not_stall_the_duplicate_scan():
     import time

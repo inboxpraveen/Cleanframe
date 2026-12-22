@@ -11,9 +11,11 @@ bounded sampling for large columns, regex length guards, and CSV formula escapin
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
-import tempfile
+import secrets
+import stat
 import unicodedata
 import warnings
 from collections.abc import Callable, Iterator
@@ -26,6 +28,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from . import _chunk_state
 from .errors import CleanFrameError, CleanFrameWarning, OutputError
 
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -83,19 +86,77 @@ def map_pure(series: pd.Series, fn: Callable[[Any], Any]) -> pd.Series:
     would have) and fanned back out by position. Missing cells use ``fn(NaN)``, as the
     plain map would. Anything that is not an all-``str`` object column, or that has
     little repetition, takes the ordinary path.
+
+    In a streamed replay every chunk of a long file takes the per-value path, as the
+    whole file does (the trailing ``fn(NaN)`` makes whole numbers decimals), and results
+    are remembered from one chunk to the next.
     """
-    n = len(series)
-    if n < _UNIQUE_MAP_MIN_ROWS or not is_pure_string(series):
+    state = _chunk_state.current()
+    if state is not None and state.cell_by_cell:
+        return pd.Series([fn(v) for v in series], index=series.index, dtype=object, name=series.name)
+    if state is None:
+        return map_cells(series, fn)
+    if holds_large_ints(series):
+        return _map_ints(series, fn)
+    if state.rows < _UNIQUE_MAP_MIN_ROWS or not is_pure_string(series):
         return series.map(fn)
     codes, uniques = pd.factorize(series)
-    if len(uniques) > n * _UNIQUE_MAP_MAX_SHARE:
+    return _map_distinct(series, state.cached(fn), codes, uniques)
+
+
+def map_cells(series: pd.Series, fn: Callable[[Any], Any]) -> pd.Series:
+    """:func:`map_pure` for a whole column. Exported code embeds it with its helpers."""
+    if holds_large_ints(series):
+        return _map_ints(series, fn)
+    if len(series) < _UNIQUE_MAP_MIN_ROWS or not is_pure_string(series):
         return series.map(fn)
-    probe = pd.Series([*uniques, np.nan], dtype=object)
-    mapped = probe.map(fn)
+    codes, uniques = pd.factorize(series)
+    if len(uniques) > len(series) * _UNIQUE_MAP_MAX_SHARE:
+        return series.map(fn)
+    return _map_distinct(series, fn, codes, uniques)
+
+
+def _map_distinct(series: pd.Series, fn: Callable[[Any], Any], codes: Any, uniques: Any) -> pd.Series:
+    mapped = pd.Series([*uniques, np.nan], dtype=object).map(fn)
     out = mapped.iloc[codes]  # a code of -1 (missing) selects the trailing fn(NaN) result
     out.index = series.index
     out.name = series.name
     return out
+
+
+def holds_large_ints(series: pd.Series) -> bool:
+    """True for a nullable integer column with a blank and a value a float64 rounds.
+
+    ``Series.map`` hands such a column to the function as floats, so
+    ``9007199254740993`` arrives as its neighbour. Smaller values survive that.
+    """
+    dtype = series.dtype
+    if not (pd.api.types.is_extension_array_dtype(dtype) and pd.api.types.is_integer_dtype(dtype)):
+        return False
+    present = series.dropna()
+    if not len(present) or len(present) == len(series):
+        return False
+    return bool(present.max() >= 2**53 or present.min() <= -(2**53))
+
+
+def _map_ints(series: pd.Series, fn: Callable[[Any], Any]) -> pd.Series:
+    """``series.map(fn)`` on exact integers; a result of whole numbers keeps the type."""
+    cells = [fn(np.nan if v is pd.NA else int(v)) for v in series]
+    out = pd.Series(cells, index=series.index, dtype=object, name=series.name)
+    if pd.api.types.infer_dtype(out, skipna=True) == "integer":
+        return out.astype(series.dtype)
+    # Whole numbers beside fractions stay as they are: one float type would round them.
+    return out if pd.api.types.infer_dtype(out, skipna=True) == "mixed-integer-float" else out.infer_objects()
+
+
+def blankable(series: pd.Series) -> pd.Series:
+    """``series`` ready to have cells blanked: whole numbers a float64 rounds become nullable."""
+    kind = getattr(series.dtype, "kind", "")
+    if not isinstance(series.dtype, np.dtype) or kind not in "iu" or not len(series):
+        return series
+    if series.max() < 2**53 and series.min() > -(2**53):
+        return series
+    return series.astype("Int64" if kind == "i" else "UInt64")
 
 
 def is_string_like(series: pd.Series) -> bool:
@@ -484,15 +545,39 @@ def load_yaml(text: str, *, error: type = CleanFrameError, what: str = "input"):
         raise error(f"Invalid {what} YAML: {exc}") from exc
 
 
+def _create_staging(path: Path) -> Path:
+    """A new empty file beside ``path``, with the permissions ``path`` has or would get.
+
+    An existing target keeps its mode (always writable by its owner, who is about to
+    write it). A new one gets what ``open(path, "w")`` gives: the system applies the
+    umask, which cannot be read without changing it for every thread.
+    """
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode) | stat.S_IRUSR | stat.S_IWUSR
+    except OSError:
+        mode = None
+    while True:
+        tmp = path.parent / f".cf-{secrets.token_hex(8)}{path.suffix}"
+        try:
+            os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if mode is None else 0o600))
+        except FileExistsError:
+            continue
+        if mode is not None and os.name != "nt":
+            with contextlib.suppress(OSError):  # a filesystem without permissions
+                os.chmod(tmp, mode)
+        return tmp
+
+
 @contextmanager
 def temporary_sibling(path: Path) -> Iterator[Path]:
-    """Reserve a private staging file on the target filesystem for one writer."""
+    """Reserve a staging file on the target filesystem for one writer.
+
+    It is moved over ``path``, so it carries the permissions the output should have.
+    """
     try:
-        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".cf-", suffix=path.suffix)
-        os.close(fd)
+        tmp = _create_staging(path)
     except OSError as exc:
         raise OutputError(f"Could not stage output for {path}: {exc}") from exc
-    tmp = Path(name)
     try:
         yield tmp
     finally:
@@ -541,6 +626,8 @@ __all__ = [
     "safe_compile_regex",
     "sanitize_csv_value",
     "is_pure_string",
+    "blankable",
+    "map_cells",
     "map_pure",
     "sanitize_dataframe_for_csv",
     "sanitize_dataframe_for_spreadsheet",

@@ -96,6 +96,29 @@ def _date_source() -> str:
     return "\n" + "\n\n".join(parts) + "\n"
 
 
+def _map_source() -> str:
+    """The executor's cell mapping, embedded verbatim: it decides a mapped column's type."""
+    import inspect
+
+    from . import _util
+
+    constants = (
+        f"_UNIQUE_MAP_MIN_ROWS = {_util._UNIQUE_MAP_MIN_ROWS!r}\n"
+        f"_UNIQUE_MAP_MAX_SHARE = {_util._UNIQUE_MAP_MAX_SHARE!r}\n"
+    )
+    return "\n" + "\n\n".join([constants, *(
+        inspect.getsource(fn)
+        for fn in (
+            _util.is_pure_string,
+            _util.holds_large_ints,
+            _util._map_ints,
+            _util._map_distinct,
+            _util.map_cells,
+            _util.blankable,
+        )
+    )])
+
+
 def _fill_source() -> str:
     """The executor's ``fill_na`` and text-dtype helpers, embedded verbatim."""
     import inspect
@@ -164,6 +187,8 @@ Edit freely — this file has no third-party dependency. Regenerate with
 ``result.code.save(...)`` if you change the recipe.
 """
 
+from __future__ import annotations
+
 import datetime
 import re
 import unicodedata
@@ -229,8 +254,8 @@ def _map_values(series, mapping, case_insensitive=False):
     """normalize_values: applies to every non-missing cell, not just strings."""
     if case_insensitive:
         folded = {str(k).strip().casefold(): v for k, v in mapping.items()}
-        return series.map(lambda v: v if _is_na(v) else map_folded(folded, v))
-    return series.map(lambda v: v if _is_na(v) else map_exact(mapping, v))
+        return map_cells(series, lambda v: v if _is_na(v) else map_folded(folded, v))
+    return map_cells(series, lambda v: v if _is_na(v) else map_exact(mapping, v))
 
 
 def _parse_number(series, decimal=".", thousands=",", symbols=()):
@@ -266,7 +291,7 @@ def _detect_currency(v, default=None):
 
 
 def _normalize_phone(series, default_country_code=None):
-    return series.map(lambda v: v if _is_na(v) else normalize_phone_text(v, default_country_code))
+    return map_cells(series, lambda v: v if _is_na(v) else normalize_phone_text(v, default_country_code))
 
 
 def _parse_unit_scalar(v):
@@ -644,7 +669,9 @@ def _emit_validations(rules: list[ValidationRule], unsupported: list[str]) -> li
     # Null-blank against the snapshot (masks were all computed pre-null), then drop once.
     for i, col in null_targets:
         lines.append(f"    if {col!r} in df.columns:")
-        lines.append(f"        df.loc[~_pass{i}, {col!r}] = np.nan")
+        lines.append(f"        if not _pass{i}.all():")
+        lines.append(f"            df[{col!r}] = blankable(df[{col!r}])")
+        lines.append(f"            df.loc[~_pass{i}, {col!r}] = np.nan")
     lines.append("    df = df[~_remove]")
     return lines
 
@@ -765,6 +792,7 @@ def generate_code(
         _phoneparse_source(),
         _textparse_source(),
         _date_source(),
+        _map_source(),
         _fill_source(),
         _HELPERS,
         _plugin_helpers(recipe),

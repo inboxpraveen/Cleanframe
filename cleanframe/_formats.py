@@ -185,14 +185,8 @@ def open_binary(path: Path, method: str | None = None) -> IO[bytes]:
     if method == "zstd":
         zstd = _zstd_module()
         if hasattr(zstd, "ZstdDecompressor") and hasattr(zstd.ZstdDecompressor, "stream_reader"):
-            raw = open(path, "rb")
-            try:
-                reader = zstd.ZstdDecompressor().stream_reader(raw, closefd=True)
-            except BaseException:
-                raw.close()
-                raise
             # A buffered wrapper makes it a regular binary file object for pandas.
-            return io.BufferedReader(_ReadIntoAdapter(reader))
+            return io.BufferedReader(_ZstdReader(open(path, "rb"), zstd.ZstdDecompressor()))
         return zstd.open(path, "rb")
     if method == "zip":
         member = zip_member(path)
@@ -260,23 +254,54 @@ def pandas_source(path: Path) -> Iterator[Any]:
         yield handle
 
 
-class _ReadIntoAdapter(io.RawIOBase):
-    """A RawIOBase view of a third-party decompression reader."""
+#: Compressed bytes decompressed at a time: small, because a block of repeated bytes
+#: can expand several thousand times.
+_ZSTD_BLOCK = 16 * 1024
 
-    def __init__(self, reader: Any) -> None:
-        self._reader = reader
+
+class _ZstdReader(io.RawIOBase):
+    """Decompressed bytes of a .zst file, frame by frame.
+
+    ``zstandard``'s own stream reader treats the end of the input as the end of the
+    data, so half a file reads as a shorter one. A frame that has not ended raises
+    :class:`EOFError` here, as :mod:`gzip`, :mod:`bz2` and :mod:`lzma` do.
+    """
+
+    def __init__(self, raw: IO[bytes], decompressor: Any) -> None:
+        self._raw = raw
+        self._decompressor = decompressor
+        self._frame: Any = None
+        self._input = b""
+        self._output = memoryview(b"")
 
     def readable(self) -> bool:
         return True
 
     def readinto(self, buffer: Any) -> int:
-        data = self._reader.read(len(buffer))
-        buffer[: len(data)] = data
-        return len(data)
+        while not len(self._output):
+            if not self._input:
+                self._input = self._raw.read(_ZSTD_BLOCK)
+                if not self._input:
+                    if self._frame is not None:
+                        raise EOFError(
+                            "Compressed file ended before the end-of-stream marker was reached"
+                        )
+                    return 0
+            if self._frame is None:
+                self._frame = self._decompressor.decompressobj()
+            self._output = memoryview(self._frame.decompress(self._input))
+            self._input = b""
+            if self._frame.eof:
+                self._input = self._frame.unused_data
+                self._frame = None
+        n = min(len(buffer), len(self._output))
+        buffer[:n] = self._output[:n]
+        self._output = self._output[n:]
+        return n
 
     def close(self) -> None:
         if not self.closed:
-            self._reader.close()
+            self._raw.close()
         super().close()
 
 

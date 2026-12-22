@@ -18,7 +18,7 @@ from typing import Any
 
 import pandas as pd
 
-from ._util import DEFAULT_MAX_DIFF_CHANGES
+from ._util import DEFAULT_MAX_DIFF_CHANGES, holds_large_ints
 from .ops import _is_na
 
 
@@ -47,10 +47,12 @@ def _needs_exact_compare(before: pd.Series, after: pd.Series) -> bool:
     ``int64 == float64`` promotes to float64, so ``9007199254740993`` compares equal
     to the ``9007199254740992.0`` it was rounded to.
     """
+    if holds_large_ints(before) or holds_large_ints(after):
+        return True  # to_numpy() makes floats of a nullable column with a blank
     kinds = {before.dtype.kind, after.dtype.kind}
     if kinds != {"i", "f"} and kinds != {"u", "f"}:
         return False
-    ints = before if before.dtype.kind in "iu" else after
+    ints = (before if before.dtype.kind in "iu" else after).dropna()
     if ints.empty:
         return False
     arr = ints.to_numpy()

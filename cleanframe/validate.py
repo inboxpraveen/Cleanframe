@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from ._util import map_pure, safe_compile_regex
+from ._util import blankable, map_pure, safe_compile_regex
 from .checks import (
     _CMP_RE,
     VALIDATOR_REGISTRY,
@@ -259,6 +259,8 @@ def apply_validations(
         quarantine_df[_reason_column(work)] = ["; ".join(reasons[i]) for i in ordered]
 
     for col, ids in null_actions:
+        if ids:
+            work[col] = blankable(work[col])
         work.loc[ids, col] = np.nan
 
     removed = quarantine_ids | drop_ids

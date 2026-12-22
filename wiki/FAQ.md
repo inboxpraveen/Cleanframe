@@ -94,7 +94,7 @@ pip install "cleanframe-engine[excel]"
 ```
 
 That covers `.xlsx` / `.xlsm`. A legacy `.xls` needs `pip install xlrd`; writing
-`.xls` is refused — write `.xlsx`.
+`.xls` or `.xlsm` is refused — write `.xlsx`.
 
 ## How do I handle Parquet, Feather or compressed files?
 
