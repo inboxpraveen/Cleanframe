@@ -867,6 +867,8 @@ def cast(series: pd.Series, to: str) -> pd.Series:
                 return pd.NA
             if isinstance(v, bool):
                 return v
+            if not isinstance(v, str) and v in (0, 1):
+                return bool(v)  # a blank makes a column of 1 and 0 arrive as 1.0 and 0.0
             token = str(v).strip().casefold()
             if token in _TRUE_TOKENS:
                 return True

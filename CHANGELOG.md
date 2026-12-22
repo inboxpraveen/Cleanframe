@@ -107,6 +107,9 @@ because the old value was wrong: see "Check before upgrading".
 - One column of a large CSV could come back part numbers, part text.
 - Trailing delimiters are accepted on any CSV row, not only from the first one.
 - JSON output no longer turns `1.23e-12` into `0.0`.
+- `cast: bool` lost every value of a 1/0 column that has a blank.
+- On pandas 3, `on_fail: null` failed on a true/false column, and an `in […]` check failed on
+  an all-blank text column.
 - `on_fail: null` and exported code no longer round large IDs, and exported
   `normalize_values` gives numbers the same type as replay.
 - On Linux and macOS output files were readable by their owner only. They get normal
@@ -118,7 +121,8 @@ because the old value was wrong: see "Check before upgrading".
 ### Security and privacy
 
 - API keys never appear in warnings, errors or recipes. Decision requests refuse
-  redirects and URLs with credentials, and a delivered request is not sent twice.
+  redirects and URLs with credentials, and a request to a decision-model endpoint is not
+  sent again after a read timeout. (`decide=` through an LLM still allows its SDK one retry.)
 - Under `metadata` exposure, a file that seems to have no header row is not sent, and a
   schema's allowed values are sent as a count. Under `sample`, emails and phone numbers
   inside text values are redacted, and the warning that values were sent also appears

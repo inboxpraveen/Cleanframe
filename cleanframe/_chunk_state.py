@@ -213,6 +213,10 @@ def _whole_dtype(op: str, outcomes: set[_Outcome]) -> str | None:
     if op == "null" and all(o.source == "int64" for o in outcomes):
         # Blanking keeps large whole numbers exact as Int64 (_util.blankable).
         return "Int64" if any(o.large for o in outcomes) else "float64"
+    if op == "normalize_values" and "object" in dtypes and all(o.source == "Int64" for o in outcomes) and (
+        any(o.had_missing for o in outcomes)
+    ):
+        return None  # a blank anywhere makes some pandas versions map 1 as 1.0 in the whole file
     if len(dtypes) == 1 and next(iter(dtypes)) in ("object", "float64", "Int64"):
         return ""  # a missing cell fits these types
     if all(o.source == "boolean" for o in outcomes) and dtypes <= {"bool", "object"}:

@@ -407,6 +407,50 @@ def test_the_shortcut_for_plain_money_agrees_with_the_full_rules(monkeypatch):
     assert quick == [repr(_numparse.parse_number_text(c)) for c in cells]
 
 
+@pytest.mark.parametrize("cells", [
+    pd.Series([1.0, 0.0, None]), pd.Series(pd.array([1, 0, None], dtype="Int64")),
+    pd.Series([1, 0, None], dtype=object), pd.Series(["1", "no", None], dtype=object),
+])
+def test_ones_and_zeros_beside_a_blank_cast_to_booleans(cells):
+    recipe = cf.Recipe.from_dict({"columns": {"v": {"ops": [{"cast": "bool"}]}}})
+    for frame in _both(recipe, pd.DataFrame({"v": cells})):
+        assert frame["v"].tolist()[:2] == [True, False] and frame["v"].isna().tolist() == [False, False, True]
+
+
+def test_failed_booleans_can_be_blanked():
+    recipe = cf.Recipe.from_dict({
+        "columns": {"v": {}}, "validate": [{"column": "v", "check": "in [True]", "on_fail": "null"}],
+    })
+    for frame in _both(recipe, pd.DataFrame({"v": [True, False]})):
+        assert frame["v"].isna().tolist() == [False, True] and frame["v"].iloc[0] is True
+
+
+def test_membership_check_on_an_all_blank_text_column(tmp_path):
+    source = tmp_path / "blank.csv"
+    source.write_text("v,w\n,1\n,2\n", encoding="utf-8")
+    recipe = cf.Recipe.from_dict({
+        "columns": {"v": {"ops": ["normalize_phone", {"cast": "string"}, "lowercase"]}},
+        "validate": [{"column": "v", "check": "in [a, b]", "on_fail": "quarantine"}],
+    })
+    for frame in _both(recipe, cf.read_frame(source)):
+        assert frame["v"].isna().all() and len(frame) == 2
+
+
+def test_streaming_a_map_over_nullable_integers_agrees_or_refuses(tmp_path):
+    source, whole, streamed = (tmp_path / n for n in ("in.csv", "whole.jsonl", "streamed.jsonl"))
+    source.write_text("v,w\n2,a\n2,a\n,a\n2,a\n1,a\n", encoding="utf-8")
+    recipe = cf.Recipe.from_dict({"columns": {"v": {"ops": [
+        {"cast": "int"}, {"normalize_values": {"map": {"1": "one"}}}]}}})
+    cf.write_frame(cf.apply_recipe(source, recipe, check_drift=False).dataframe, whole)
+    for size in (1, 2, 3):
+        try:
+            cf.stream_apply(recipe, source, streamed, chunksize=size, check_drift=False, overwrite=True)
+        except cf.CleanFrameError as exc:
+            assert "Cannot stream" in str(exc)
+        else:
+            assert streamed.read_bytes() == whole.read_bytes()
+
+
 # -- speed ------------------------------------------------------------------------
 def test_free_text_does_not_stall_the_duplicate_scan():
     import time

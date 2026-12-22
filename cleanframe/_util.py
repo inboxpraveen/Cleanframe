@@ -150,7 +150,13 @@ def _map_ints(series: pd.Series, fn: Callable[[Any], Any]) -> pd.Series:
 
 
 def blankable(series: pd.Series) -> pd.Series:
-    """``series`` ready to have cells blanked: whole numbers a float64 rounds become nullable."""
+    """``series`` ready to have cells blanked, without changing the others.
+
+    Whole numbers that a float64 would round become nullable. Booleans become objects, as
+    pandas did itself until version 3 made it an error.
+    """
+    if series.dtype == bool:
+        return series.astype(object)
     kind = getattr(series.dtype, "kind", "")
     if not isinstance(series.dtype, np.dtype) or kind not in "iu" or not len(series):
         return series
@@ -559,7 +565,10 @@ def _create_staging(path: Path) -> Path:
     while True:
         tmp = path.parent / f".cf-{secrets.token_hex(8)}{path.suffix}"
         try:
-            os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if mode is None else 0o600))
+            if mode is None:
+                open(tmp, "xb").close()
+            else:  # private until it has the target's mode
+                os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         except FileExistsError:
             continue
         if mode is not None and os.name != "nt":

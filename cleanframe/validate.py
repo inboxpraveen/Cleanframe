@@ -92,7 +92,10 @@ def _membership_mask(series: pd.Series, values: list[Any]) -> pd.Series:
             as_str.update(_BOOL_SPELLINGS[value])
         else:
             as_str.add(str(value))
-    return series.isna() | series.isin(values) | series.astype(str).isin(as_str)
+    blank = series.isna()
+    if blank.all():
+        return blank  # Arrow refuses to look for text in a column that has none
+    return blank | series.isin(values) | series.astype(str).isin(as_str)
 
 
 def _regex_mask(series: pd.Series, pattern: str) -> pd.Series:

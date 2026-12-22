@@ -342,10 +342,12 @@ def _normalize_unit(series, to="g", emit_unit_column=False):
 
 def _to_bool(series):
     def one(v):
-        if v is None or (isinstance(v, float) and np.isnan(v)):
+        if _is_na(v):
             return pd.NA
         if isinstance(v, bool):
             return v
+        if not isinstance(v, str) and v in (0, 1):
+            return bool(v)
         t = str(v).strip().casefold()
         if t in _TRUE_TOKENS:
             return True
@@ -400,7 +402,10 @@ def _v_in(s, values):
             as_str.update(_BOOL_SPELLINGS[v])
         else:
             as_str.add(str(v))
-    return s.isna() | s.isin(values) | s.astype(str).isin(as_str)
+    blank = s.isna()
+    if blank.all():
+        return blank
+    return blank | s.isin(values) | s.astype(str).isin(as_str)
 
 
 def _v_matches(s, pattern):
