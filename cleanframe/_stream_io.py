@@ -741,7 +741,9 @@ class JsonLinesChunkWriter(_TextWriter):
 
     @staticmethod
     def _lines(frame: pd.DataFrame) -> str:
-        return frame.to_json(orient="records", lines=True, force_ascii=False, date_format="iso")
+        from .dataio import json_lines
+
+        return json_lines(frame)
 
     def write(self, frame: pd.DataFrame) -> None:
         if len(frame) and len(frame.columns):

@@ -21,6 +21,7 @@ import csv as _csv
 import importlib.util
 import io
 import json
+import math
 import os
 import re as _re
 import warnings
@@ -30,6 +31,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ._formats import (
@@ -1292,6 +1294,87 @@ def _read_frame(
         ) from exc
 
 
+#: Decimals written for a JSON number that pandas' default of 10 would change
+#: (``1.23e-12`` becomes ``0.0``): the most pandas offers. A value under about 1e-15, or
+#: one with more than 15 decimals, is still shortened. Parquet, Feather and CSV keep
+#: every digit. Other numbers stay at 10, where 8.13 is not spelled 8.130000000000001.
+JSON_DECIMALS = 15
+
+
+def _needs_more_decimals(df: pd.DataFrame) -> np.ndarray:
+    """Per row, whether it holds a float that 10 decimals do not reproduce."""
+    rows = np.zeros(len(df), dtype=bool)
+    for i, dtype in enumerate(df.dtypes):
+        column = df.iloc[:, i]
+        if pd.api.types.is_object_dtype(dtype):
+            if pd.api.types.infer_dtype(column, skipna=True) in ("string", "empty", "integer", "boolean"):
+                continue
+            column = column.map(lambda v: v if isinstance(v, float) else math.nan)
+        elif not pd.api.types.is_float_dtype(dtype):
+            continue
+        values = column.to_numpy(dtype="float64", na_value=math.nan)
+        with np.errstate(all="ignore"):
+            suspect = np.isfinite(values) & (np.round(values, 10) != values)
+        # Rounding in binary is itself inexact for large values: settle those as text.
+        at = np.flatnonzero(suspect & ~rows)
+        rows[[k for k in at if float(f"{values[k]:.10f}") != values[k]]] = True
+    return rows
+
+
+def json_lines(df: pd.DataFrame) -> str:
+    """``df`` as JSON Lines. Each line depends on its own row only, so chunks can be joined."""
+    options: dict[str, Any] = {
+        "orient": "records", "lines": True, "force_ascii": False, "date_format": "iso",
+    }
+    text = df.to_json(**options)
+    more = _needs_more_decimals(df)
+    if not more.any():
+        return text
+    lines = text.split("\n")
+    precise = df[more].to_json(**options, double_precision=JSON_DECIMALS).split("\n")
+    for at, line in zip(np.flatnonzero(more), precise, strict=False):
+        lines[at] = line
+    return "\n".join(lines)
+
+
+def _write_utf8(path: Path, text: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+
+
+def check_write_format(path: str | Path) -> tuple[str, str | None]:
+    """``(suffix, compression)`` of an output path, or an :class:`OutputError`.
+
+    Decided by the name alone, so it can run before any work is done. An existing
+    archive's contents never choose the output format.
+    """
+    path = Path(path)
+    suffix, compression = split_suffix(path, probe=False)
+    if compression is not None and suffix not in (*_CSV_SUFFIXES, *_JSON_SUFFIXES):
+        raise OutputError(
+            f"Cannot write {path.name}: {suffix or 'this format'} cannot be wrapped in "
+            f"{compression} compression. Compress CSV or JSON output, or drop the "
+            f"{path.suffix} suffix (Parquet and Feather compress internally)."
+        )
+    if suffix not in (*_CSV_SUFFIXES, *_JSON_SUFFIXES, *_EXCEL_SUFFIXES, *COLUMNAR_SUFFIXES):
+        raise OutputError(
+            f"Cannot write {path.name}: unknown output format {suffix!r}. Use .csv, .tsv, "
+            ".txt, .json, .jsonl, .ndjson, .xlsx, .parquet or .feather (CSV and JSON may "
+            "end in .gz, .bz2, .xz, .zst or .zip)."
+        )
+    if suffix == ".xls":
+        raise OutputError(
+            "Writing legacy .xls is not supported: pandas emits .xlsx bytes, which "
+            "Excel refuses under an .xls name. Write .xlsx instead."
+        )
+    if suffix == ".xlsm":
+        raise OutputError(
+            f"Cannot write {path.name}: .xlsm is a workbook with macros, and Excel refuses "
+            "one that has none. Write .xlsx instead."
+        )
+    return suffix, compression
+
+
 def _write_dispatch(
     df: pd.DataFrame,
     target: Path,
@@ -1353,9 +1436,19 @@ def _write_text_format(df: pd.DataFrame, target: Any, suffix: str, sanitize_csv:
         kwargs.setdefault("date_format", "iso")
         kwargs.setdefault("lines", suffix != ".json")
         kwargs.setdefault("indent", None if kwargs["lines"] else 2)
+        if "double_precision" not in kwargs:
+            if kwargs == {"force_ascii": False, "date_format": "iso", "lines": True, "indent": None}:
+                text = json_lines(df)
+                if isinstance(target, Path):
+                    _write_utf8(target, text)
+                else:
+                    target.write(text)
+                return
+            if _needs_more_decimals(df).any():
+                kwargs["double_precision"] = JSON_DECIMALS
         df.to_json(target, orient="records", **kwargs)
         return
-    if suffix in (".xlsx", ".xlsm"):
+    if suffix == ".xlsx":
         out = sanitize_dataframe_for_spreadsheet(df) if sanitize_csv else df
         kwargs.setdefault("engine", "openpyxl")
         out.to_excel(target, index=False, **kwargs)
@@ -1396,6 +1489,7 @@ def write_frame(
     """
     if not isinstance(df, pd.DataFrame):
         raise CleanFrameError(f"write_frame expects a DataFrame, got {type(df).__name__}.")
+    suffix, compression = check_write_format(path)
     path = check_output_target(path, source, overwrite=overwrite)
     named = [str(n) for n in df.index.names if n is not None]
     if named:
@@ -1404,25 +1498,6 @@ def write_frame(
             "reset_index() first to keep it as columns.",
             CleanFrameWarning,
             stacklevel=2,
-        )
-    # From the name alone: an existing archive's contents never choose the output format.
-    suffix, compression = split_suffix(path, probe=False)
-    if compression is not None and suffix not in (*_CSV_SUFFIXES, *_JSON_SUFFIXES):
-        raise OutputError(
-            f"Cannot write {path.name}: {suffix or 'this format'} cannot be wrapped in "
-            f"{compression} compression. Compress CSV or JSON output, or drop the "
-            f"{path.suffix} suffix (Parquet and Feather compress internally)."
-        )
-    if suffix not in (*_CSV_SUFFIXES, *_JSON_SUFFIXES, *_EXCEL_SUFFIXES, *COLUMNAR_SUFFIXES):
-        raise OutputError(
-            f"Cannot write {path.name}: unknown output format {suffix!r}. Use .csv, .tsv, "
-            ".txt, .json, .jsonl, .ndjson, .xlsx, .parquet or .feather (CSV and JSON may "
-            "end in .gz, .bz2, .xz, .zst or .zip)."
-        )
-    if suffix == ".xls":
-        raise OutputError(
-            "Writing legacy .xls is not supported: pandas emits .xlsx bytes, which "
-            "Excel refuses under an .xls name. Write .xlsx instead."
         )
     try:
         with temporary_sibling(path) as tmp:
