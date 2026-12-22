@@ -1038,7 +1038,7 @@ def _sanitize_llm_recipe(data: Any) -> list[str]:
     """
     from .errors import CleanFrameError
     from .ops import OP_REGISTRY, normalize_op
-    from .recipe import _COLUMN_RESERVED, ValidationRule, _fuse_scalar_arguments
+    from .recipe import _COLUMN_RESERVED, _KNOWN_CODES, ValidationRule, _fuse_scalar_arguments
 
     dropped: list[str] = []
     if not isinstance(data, dict):
@@ -1108,6 +1108,12 @@ def _sanitize_llm_recipe(data: Any) -> list[str]:
         if rename is not None and (not isinstance(rename, str) or not rename.strip()):
             dropped.append(f"{where}: rename_to {rename!r}")
             spec.pop("rename_to")
+        currency = spec.get("currency")
+        if currency is not None and (
+            not isinstance(currency, str) or currency.upper() not in _KNOWN_CODES
+        ):
+            dropped.append(f"{where}: currency {currency!r}")
+            spec.pop("currency")
         ops = clean_entries(spec.pop("ops", None), where, "column")
         for key in [k for k in spec if k not in _COLUMN_RESERVED]:
             entry = clean_entry({key: spec.pop(key)}, where, "column")
@@ -1253,7 +1259,7 @@ def complete_within(
     cap = budget.cap(system + user, max_tokens, minimum=_MIN_ANSWER_TOKENS)
     try:
         response = client.complete(system, user, max_tokens=cap)
-    except LLMError:
+    except RequestNotSent:
         raise
     except Exception:
         budget.charge_unanswered(system + user)

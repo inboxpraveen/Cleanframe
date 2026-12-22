@@ -156,6 +156,16 @@ def test_a_bad_dedup_or_sibling_op_costs_only_itself():
     assert "parse_number" in dropped and "dedup" in dropped and "'X'" in dropped
 
 
+@pytest.mark.parametrize("currency", [5, {"x": 1}, "dollars", ""])
+def test_a_bad_currency_costs_only_itself(currency):
+    df = pd.DataFrame({"Amt": ["1.20", "2.30"]})
+    reply = _plan({"Amt": {"ops": ["parse_number"], "currency": currency}})
+    result, _ = _clean(df, llm=Fake(reply))
+    assert "llm_fallback" not in result.recipe.meta
+    assert result.dataframe["Amt"].tolist() == [1.2, 2.3]
+    assert "currency" in result.recipe.meta["llm_dropped"][0]
+
+
 def test_a_whole_table_op_written_as_the_prompt_says_loads():
     @cf.register_op("drop_blank_rows_demo", scope="frame")
     def drop_blank_rows_demo(df):
@@ -521,6 +531,15 @@ def test_the_budget_covers_decisions():
     backend = _Backend(DecisionResponse({}, "b", input_tokens=5_000))
     _clean(_cities(), decide=backend, llm_exposure="sample", max_tokens_budget=4_000)
     assert len(backend.sent) == 1
+
+
+@pytest.mark.parametrize("exc", [LLMError("empty answer"), RuntimeError("timeout")])
+def test_a_call_that_failed_after_sending_is_charged(exc):
+    from cleanframe.llm import TokenBudget
+
+    budget = TokenBudget(100_000)
+    _clean(pd.DataFrame({"a": ["x", "y"]}), llm=Fake("", exc=exc), max_tokens_budget=budget)
+    assert budget.spent > 400
 
 
 def test_the_budget_is_shared_by_every_sheet(tmp_path):
