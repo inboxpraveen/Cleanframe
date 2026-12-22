@@ -79,8 +79,11 @@ the same workflow: they return structured JSON and refuse unsafe writes.
    cleanframe suggest new.csv --recipe data.recipe.yaml --update -o data.patched.yaml
    ```
 
-   `--update` drafts a patch: renamed columns repointed, new date formats added; structural
-   changes are only reported. Show the patch to the user. Once they approve, apply with
+   `--update` drafts a patch: renamed columns repointed, new date formats added; other
+   changes are only reported. If the user approves one of those, add
+   `--accept new_column:NAME` (also `missing_column`, `dtype_change`, `blank_column`,
+   `null_rate_change`, `unmapped_spelling`) or `--rename OLD=NEW`. Never accept a finding the
+   user has not seen. Show the patch to the user. Once they approve, apply with
    `--recipe data.patched.yaml` and keep the reviewed recipe in git.
 
 6. **Optional: plain pandas.** Export the *reviewed* recipe as a standalone script with no

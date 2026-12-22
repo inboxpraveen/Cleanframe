@@ -17,6 +17,23 @@ call at all.
 By design. Missingness is reported; `fill_na` is never auto-proposed. Add it to
 the recipe yourself if imputation is appropriate.
 
+## Can I use it on a DataFrame I already have?
+
+Yes. `cf.clean(df)` and `cf.apply_recipe(df, recipe)` take a DataFrame and return one, with the
+same index, row order and dtypes for everything the recipe does not change. The input is not
+modified. See [What comes back](api-reference.md#what-comes-back).
+
+## Does replay use a model or tokens?
+
+No. A model is optional and is only ever called while planning. `apply_recipe`, `stream_apply`,
+`suggest_update` and exported code run locally.
+
+## Why was a money column left as text?
+
+Values such as `$1.5M`, `5 lakh` or `50¢` carry a scale. Reading `1.5` would be wrong, so
+`parse_number` makes them missing and counts them, and `clean` leaves a column alone when most of
+it is like that (`unsupported_number_format`). Expand the values first with `replace` or a plugin op.
+
 ## Why did a recipe column get skipped?
 
 The source column was missing from the frame. Non-strict modes warn and continue;

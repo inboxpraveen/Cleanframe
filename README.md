@@ -40,15 +40,53 @@ parse amounts such as `₹1,20,000`, check email addresses and keep failed rows
 in a separate file with the reason for each failure. You can review the steps
 in a YAML recipe and commit it alongside your import job.
 
-## What's new in 0.8.0
+## Use it on the DataFrame you already have
 
-Clean files too big for memory in the format you already have. Streamed replay
-now reads Parquet, Feather and JSON Lines as well as CSV, and writes any of them.
-Compressed exports such as `orders.csv.gz` or a zipped CSV are read and written by
-name. `clean --sample-rows N` plans a recipe on the first N rows of a large file;
-the recipe then replays every row. Prompts sent to an LLM are 35-60% smaller.
-The [release notes](https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.8.0)
-list three output changes to check before upgrading.
+```python
+import cleanframe as cf
+
+result = cf.clean(df)                                  # plan once, no API key needed
+result.recipe.save("orders.recipe.yaml")               # review it, commit it
+
+df = cf.apply_recipe(next_df, "orders.recipe.yaml").dataframe   # every run after that
+```
+
+`df` stays a normal pandas DataFrame. Your object is never modified. The index, row
+order, `attrs` and the dtypes of untouched columns come back as they were, so
+`source.join(result.dataframe)` still lines up. Column names are tidied
+to `snake_case`; pass `options={"rename_columns": False}` to keep them. `result.diff.show()` lists every changed
+cell, and `result.code` is the same cleaning as plain pandas if you ever want to stop
+using CleanFrame.
+
+## When the source changes
+
+Replay stops before writing when the file no longer matches the recipe, and says what
+changed. Accept what is fine and the recipe is patched. No model is called, and your own
+edits to the recipe are kept.
+
+```text
+$ cleanframe apply march.csv --recipe orders.recipe.yaml
+⚠ Schema drift detected in march.csv
+  • Column "Discount" is new and unrecognised
+$ cleanframe suggest march.csv --recipe orders.recipe.yaml --update --accept new_column:Discount
+```
+
+| What changed | What happens |
+|---|---|
+| A renamed column | One clear match is repointed by `suggest --update`; name the others with `--rename OLD=NEW` |
+| A new, missing or entirely blank column, or a new type | Stops. `--accept KIND:COLUMN` repairs the recipe |
+| A new date format | Stops. `suggest --update` adds the format |
+| `1.200,50` where the recipe expects `1,200.50` | Stops. Never read as a wrong number |
+| More blanks than when the recipe was planned | Reported. `--max-null-increase 0.1` turns it into a limit |
+| `PUNE.` beside the `Pune` the recipe knows | Reported. `--accept unmapped_spelling` adds it |
+
+## What's new in 0.9.0
+
+A cleaned DataFrame keeps its index and text dtypes. Recipes can be repaired after a
+change with `--accept` and `--rename`. This release also fixes values that earlier
+versions could get wrong without a warning, such as `$1.5M` read as `1.5` and `₹500/-`
+read as `-500`. The [release notes](https://github.com/inboxpraveen/Cleanframe/releases/tag/v0.9.0)
+list what to check before upgrading.
 
 ## Try it on the bundled customer file
 
@@ -159,7 +197,7 @@ A provider may bill a call that exceeds the estimate.
 | Invisible characters | zero-width spaces, BOMs, non-breaking spaces and decomposed accents (`café` typed two ways) → one normalised form |
 | Column names | `Cust Name`, `customer_name`, `CustomerName` → `customer_name` |
 | Date formats | `12/01/24`, `1 Jan 2024`, `2024-01-01` → ISO dates |
-| Currency & numbers | `₹1,20,000`, `$1,200`, `-$5`, `(1,200)`, `1.234,56`, `1200 INR` → typed floats (+ a currency column); a value whose grouping is invalid or ambiguous becomes a *counted, warned* null, never a guess |
+| Currency & numbers | `₹1,20,000`, `$1,200`, `-$5`, `(1,200)`, `1.234,56`, `1 234,56`, `₹500/-`, `1200 INR` → typed floats (+ a currency column); a value whose grouping is invalid or ambiguous becomes a *counted, warned* null, never a guess. `$1.5M` and `5 lakh` are left as text and reported |
 | Category variants | `Bengaluru` / `bengaluru ` / `BENGALURU` and typos (`Banglore`, one edit away) → one canonical value; look-alikes such as `Austria`/`Australia` stay apart; abbreviations such as `BLR` need a seed map or a [decision model](https://github.com/inboxpraveen/Cleanframe/blob/main/docs/decisions.md) |
 | Emails & phones | validation, normalization, `00`/`+` international prefixes, optional default country code |
 | Duplicates | exact duplicates are dropped (tracked in the diff); fuzzy near-duplicates and key collisions are *reported* with keep/drop proposals for you to act on |

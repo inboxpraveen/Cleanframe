@@ -160,6 +160,7 @@ cleanframe apply new.csv --recipe customer.recipe.yaml --force   # ignore drift 
 | `--max-quarantined N` | Allow at most N distinct quarantined rows |
 | `--max-quarantine-rate F` | Allow at most fraction F of input rows in quarantine (0 to 1) |
 | `--max-parse-losses N` | Allow at most N source cells lost during transforms, including later fills |
+| `--max-null-increase F` | Allow the blank share of any column to rise by at most F (0 to 1) above the share recorded in the recipe |
 
 Also takes the selection flags plus `--sep`, `--encoding`, `--text`.
 
@@ -174,6 +175,7 @@ Detect drift and optionally write a patched recipe.
 ```bash
 cleanframe suggest new.csv --recipe customer.recipe.yaml
 cleanframe suggest new.csv --recipe customer.recipe.yaml --update -o patched.recipe.yaml
+cleanframe suggest new.csv --recipe customer.recipe.yaml --update --accept new_column:Tax --rename Qty=Units
 ```
 
 | Flag | Meaning |
@@ -182,6 +184,8 @@ cleanframe suggest new.csv --recipe customer.recipe.yaml --update -o patched.rec
 | `--update` | Write a patched recipe |
 | `--out PATH`, `-o` | Where to write the patched recipe (default: `<recipe>.patched.yaml`) |
 | `--in-place` | With `--update`, overwrite the recipe file |
+| `--accept KIND[:COLUMN]` | With `--update`, approve a finding and repair the recipe for it. Repeatable. Kinds: `new_column`, `missing_column`, `dtype_change`, `blank_column`, `null_rate_change`, `unmapped_spelling` ([what each does](api-reference.md#cfsuggest_updatedata-recipe--acceptnone-renamesnone-outnone-kwargs--recipe-driftreport)) |
+| `--rename OLD=NEW` | With `--update`, say which new column replaces a missing one. Repeatable |
 
 Also takes the selection flags.
 

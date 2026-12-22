@@ -31,9 +31,10 @@ profile.py ──► detectors/ ──► planner.py ──► Recipe (recipe.py
 | `checks.py` | Check registry + the load-time name guard |
 | `diff.py` | Cell-level before/after |
 | `drift.py` | Fingerprint comparison on replay |
+| `maintain.py` | Repairs a recipe for the drift findings a person accepted |
 | `schema.py` | Target schema model |
 | `codegen.py` | Recipe → standalone pandas script; embeds the executor's own helper source |
-| `_numparse.py` / `_textparse.py` | Self-contained scalar parsers (numbers, units, ints, title case) shared verbatim by `ops.py` and generated code |
+| `_numparse.py` / `_textparse.py` / `_phoneparse.py` | Self-contained scalar parsers (numbers, units, ints, title case, phones) shared verbatim by `ops.py` and generated code |
 | `streaming.py` | Out-of-core chunked replay; two passes so its output equals a whole-frame replay |
 | `workbook.py` | Multi-sheet workbook recipes |
 | `readfix.py` | Read-time encoding / delimiter / header detection |

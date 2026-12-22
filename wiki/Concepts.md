@@ -83,7 +83,8 @@ cf.apply_recipe(df, recipe, on_drift="ignore")  # dangerous; CLI --force
 ```
 
 `cf.suggest_update()` applies safe mechanical patches (repoint renamed sources,
-extend `parse_date` formats).
+extend `parse_date` formats) and, for each finding you name in `accept=`, repairs the
+recipe for it. See [When the source changes](Production-Guide#when-the-source-changes).
 
 ## Target schema
 
