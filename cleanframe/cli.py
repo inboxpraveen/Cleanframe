@@ -750,7 +750,10 @@ def _cmd_apply(args: argparse.Namespace) -> int:
         _emit("Dry run. No files will be written.")
     limits = {
         key: getattr(args, key)
-        for key in ("min_rows_out", "max_quarantined", "max_quarantine_rate", "max_parse_losses")
+        for key in (
+            "min_rows_out", "max_quarantined", "max_quarantine_rate", "max_parse_losses",
+            "max_null_increase",
+        )
         if getattr(args, key) is not None
     }
     args.gate = QualityGate(**limits) if limits else None
@@ -823,10 +826,23 @@ def _cmd_apply(args: argparse.Namespace) -> int:
 def _cmd_suggest(args: argparse.Namespace) -> int:
     from . import suggest_update
 
-    patched, drift = suggest_update(args.file, args.recipe, **_selection_kwargs(args))
+    renames = {}
+    for pair in args.rename or ():
+        old, sep, new = pair.partition("=")
+        if not (old and sep and new):
+            raise CleanFrameError(f"--rename expects OLD=NEW, got {pair!r}.")
+        if old in renames:
+            raise CleanFrameError(f"--rename names {old!r} twice.")
+        renames[old] = new
+    if (args.accept or renames) and not args.update:
+        raise CleanFrameError("--accept and --rename change the recipe, so they need --update.")
+    patched, drift = suggest_update(
+        args.file, args.recipe, accept=args.accept, renames=renames, **_selection_kwargs(args)
+    )
     _note(drift=_drift_json(drift))
     _emit(drift.render())
-    if not drift.has_drift:
+    edited = isinstance(patched.meta.get("patched_for_drift"), list) and bool(args.accept)
+    if not drift.has_drift and not edited:
         if args.update:
             _emit("\nNothing to patch — the recipe already matches this file.")
         return EXIT_OK
@@ -859,7 +875,7 @@ def _cmd_suggest(args: argparse.Namespace) -> int:
         _note(status="drift", unresolved_drift=unresolved)
         for finding in unresolved:
             _emit(f"  • Still unresolved: {finding['kind']} on {finding['column']!r}")
-        _emit("Review the remaining changes or re-plan before replay.")
+        _emit("Review the remaining changes: --accept KIND[:COLUMN] adopts one, --rename OLD=NEW maps a header.")
         return EXIT_DRIFT
     return EXIT_OK
 
@@ -1055,6 +1071,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-quarantine-rate", type=_probability, help="maximum fraction of input rows quarantined (0 to 1)")
     p.add_argument("--max-parse-losses", type=_nonneg_int, help="maximum source cells lost to parse errors")
     p.add_argument(
+        "--max-null-increase", type=_probability,
+        help="maximum rise in any column's share of blanks since planning, from 0 to 1",
+    )
+    p.add_argument(
         "--force",
         action="store_true",
         help="apply even when schema drift is detected (default: stop)",
@@ -1082,6 +1102,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file")
     p.add_argument("--recipe", required=True, help="recipe YAML to check")
     p.add_argument("--update", action="store_true", help="write a patched recipe")
+    p.add_argument(
+        "--accept", action="append", metavar="KIND[:COLUMN]",
+        help="with --update, adopt a reported change: new_column, missing_column, dtype_change, "
+        "blank_column, null_rate_change, format_drift or unmapped_spelling (repeatable)",
+    )
+    p.add_argument(
+        "--rename", action="append", metavar="OLD=NEW",
+        help="with --update, map a renamed header the names alone do not reveal (repeatable)",
+    )
     p.add_argument(
         "--out", "-o",
         help="where to write the patched recipe (default: <recipe>.patched.yaml)",

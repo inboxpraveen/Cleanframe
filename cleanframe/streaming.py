@@ -233,6 +233,10 @@ class _Scan:
     #: Per column, the kinds of non-missing values in the whole file (see value_kinds),
     #: when asked for; ``None`` when the file's own schema fixes the types.
     kinds: dict[str, frozenset[str]] | None = None
+    #: Blank cells per column, every chunk.
+    blanks: dict[str, int] = field(default_factory=dict)
+    #: Distinct text of the columns the recipe maps categories in, every chunk.
+    spellings: dict[str, set[str]] = field(default_factory=dict)
 
 
 def value_kinds(series: pd.Series) -> set[str]:
@@ -268,9 +272,12 @@ def _scan(
     made the output differ from ``apply_recipe`` (``2`` vs ``2.0``). Scanning first
     fixes both: dtypes are the ones the whole file infers, and drift covers every row.
     """
-    from .drift import UnparsedDates, _date_ops
+    from .drift import UnparsedDates, _date_ops, category_columns
 
     seen: dict[str, set[str]] = {}
+    blanks: dict[str, int] = {}
+    spellings: dict[str, set[str]] = {}
+    mapped = category_columns(recipe) if formats else []
     rows = 0
     date_ops = list(_date_ops(recipe)) if formats else []
     currencies: dict[str, set[str]] = {c.source: set() for c in recipe.columns if formats and c.currency}
@@ -298,6 +305,8 @@ def _scan(
                 if kinds:
                     found.setdefault(str(col), set()).update(value_kinds(chunk[col]))
             _scan_values(chunk, date_ops, unparsed, currencies)
+            _count_blanks(chunk, blanks)
+            _scan_spellings(chunk, mapped, spellings)
     if not rows:
         _refuse_empty_slice(in_path, pd.DataFrame(), kwargs.get("nrows"), (recipe.read or {}).get("skiprows"))
     # A boolean column with a blank somewhere is read whole as True/False/NaN objects.
@@ -314,7 +323,25 @@ def _scan(
         dtypes=dtypes, rows=rows, unparsed=unparsed, currencies=currencies,
         bool_objects=bool_objects,
         kinds={c: frozenset(k) for c, k in found.items()} if kinds else None,
+        blanks=blanks, spellings=spellings,
     )
+
+
+def _count_blanks(chunk: pd.DataFrame, blanks: dict[str, int]) -> None:
+    from .fingerprint import blank_count
+
+    for col in chunk.columns:
+        blanks[str(col)] = blanks.get(str(col), 0) + blank_count(chunk[col])
+
+
+def _scan_spellings(chunk: pd.DataFrame, columns: list[str], seen: dict[str, set[str]]) -> None:
+    from .drift import _MAX_SPELLINGS, distinct_text
+
+    for col in columns:
+        found = seen.setdefault(col, set())
+        # Past the cap the column is skipped, so there is no need to keep collecting.
+        if col in chunk.columns and len(found) <= _MAX_SPELLINGS:
+            found |= distinct_text(chunk[col])
 
 
 def _scan_values(chunk: pd.DataFrame, date_ops, unparsed: dict, currencies: dict) -> None:
@@ -344,36 +371,27 @@ def _csv_chunks(path: Path, chunksize: int, kwargs: dict) -> Iterator[Iterator[p
 
 def _whole_file_drift(head_report: Any, scan: _Scan, recipe: Recipe, source: str) -> Any:
     """Head-sample drift, with dtype / row-count / format findings widened to every row."""
-    from ._util import canonicalize_dtype
     from .drift import (
         DriftFinding,
         DriftReport,
         _learned_shapes,
+        add_shape_findings,
+        add_spelling_findings,
         currency_drift_finding,
         format_drift_finding,
     )
     from .types import Severity
 
-    widened = {"dtype_change", "format_drift", "number_format_drift", "row_count_change", "currency_change"}
+    widened = {
+        "dtype_change", "blank_column", "null_rate_change", "unmapped_spelling", "format_drift",
+        "number_format_drift", "row_count_change", "currency_change",
+    }
     report = DriftReport(
         findings=[f for f in head_report.findings if f.kind not in widened], source=source
     )
     fp = recipe.source_fingerprint or {}
     expected = {str(k): str(v) for k, v in (fp.get("dtypes") or {}).items()}
-    for col, now in scan.dtypes.items():
-        was = expected.get(col)
-        if was is None or canonicalize_dtype(was) == canonicalize_dtype(now):
-            continue
-        report.findings.append(
-            DriftFinding(
-                kind="dtype_change",
-                message=f'Column "{col}" changed dtype ({was} → {now})',
-                severity=Severity.WARNING,
-                column=col,
-                suggestion="Re-plan or update casts if ops assume the old dtype.",
-                evidence={"was": was, "now": now},
-            )
-        )
+    add_shape_findings(report, fp, expected, scan.dtypes, scan.blanks, scan.rows)
     for col, seen in scan.unparsed.items():
         finding = format_drift_finding(col, seen, _learned_shapes(recipe, col))
         if finding is not None:
@@ -396,6 +414,7 @@ def _whole_file_drift(head_report: Any, scan: _Scan, recipe: Recipe, source: str
             )
     except (TypeError, ValueError):
         pass
+    add_spelling_findings(report, recipe, scan.spellings)
     return report
 
 
@@ -561,9 +580,12 @@ class _TypedStream:
         self.source = TypedSource(path, recipe.read or {}, chunksize)
 
     def scan(self, *, formats: bool, kinds: bool = False) -> _Scan:
-        from .drift import _date_ops
+        from .drift import _date_ops, category_columns
 
         date_ops = list(_date_ops(self.recipe)) if formats else []
+        mapped = category_columns(self.recipe) if formats else []
+        blanks: dict[str, int] = {}
+        spellings: dict[str, set[str]] = {}
         currencies: dict[str, set[str]] = {
             c.source: set() for c in self.recipe.columns if formats and c.currency
         }
@@ -572,12 +594,20 @@ class _TypedStream:
         for chunk in self.source.scan():
             rows += len(chunk)
             _scan_values(chunk, date_ops, unparsed, currencies)
+            absent = rows - len(chunk)
+            for col in chunk.columns:  # a JSON key first seen now is blank in every earlier row
+                blanks.setdefault(str(col), absent)
+            for col in blanks.keys() - set(map(str, chunk.columns)):
+                blanks[col] += len(chunk)
+            _count_blanks(chunk, blanks)
+            _scan_spellings(chunk, mapped, spellings)
         self.source.check_columns_json()
         if not rows:
             _refuse_empty_slice(self.path, pd.DataFrame(), self.source.nrows, self.source.skiprows)
         return _Scan(
             dtypes=self.source.dtypes, rows=rows, unparsed=unparsed, currencies=currencies,
             kinds=self.source.value_kinds if kinds else None,
+            blanks=blanks, spellings=spellings,
         )
 
     def head(self, rows: int) -> pd.DataFrame:
@@ -660,7 +690,12 @@ def whole_file_fingerprint(
     :func:`value_kinds`), or is ``None`` for Parquet/Feather, whose schema fixes them.
     Raises :class:`CleanFrameError` for inputs streaming cannot scan.
     """
-    from .fingerprint import DEFAULT_SAMPLE_ROWS, fingerprint_dataframe
+    from .fingerprint import (
+        DEFAULT_SAMPLE_ROWS,
+        NULL_SHARE_KEY,
+        fingerprint_dataframe,
+        null_shares,
+    )
 
     source = _stream_source(recipe, Path(path), chunksize)
     scan = source.scan(formats=False, kinds=True)
@@ -668,6 +703,7 @@ def whole_file_fingerprint(
     head = fingerprint_dataframe(source.head(rows), sample_rows=rows)
     return {
         "dtypes": dict(scan.dtypes), "row_count": scan.rows, "hash_sample": head["hash_sample"],
+        NULL_SHARE_KEY: null_shares(scan.blanks, scan.rows),
         "kinds": None if scan.kinds is None else {c: sorted(k) for c, k in scan.kinds.items()},
     }
 

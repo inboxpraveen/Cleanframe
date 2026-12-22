@@ -11,7 +11,6 @@ from __future__ import annotations
 import difflib
 import logging
 import warnings
-from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -22,16 +21,18 @@ from .detectors import run_detectors
 from .drift import DriftReport, detect_drift, learn_unparsed_dates
 from .errors import CleanFrameError, CleanFrameWarning, DriftError
 from .executor import ExecutionResult, execute
+from .fingerprint import NULL_SHARE_KEY
 from .gates import QualityGate
 from .issues import Issues
+from .maintain import Acceptance, patch_recipe
 from .planner import Planner, RulesPlanner, plan_recipe
 from .profile import profile_dataframe
 from .quality import quality_score
-from .recipe import ColumnRecipe, Recipe
+from .recipe import Recipe
 from .result import CleanResult, Report, build_profile_report_object
 from .schema import Schema
 from .schema import infer_schema as _infer_schema
-from .types import Mode, Severity
+from .types import Mode
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +601,7 @@ def _fingerprint_whole_file(recipe: Recipe, path: Path | pd.DataFrame) -> list[s
         else:
             unseen.append(f"column {column!r} reads as {now} in the whole file but {was} in the sample")
     fp["row_count"] = int(whole["row_count"])
+    fp[NULL_SHARE_KEY] = {c: s for c, s in whole[NULL_SHARE_KEY].items() if c in recorded}
     if not unseen:
         fp["hash_sample"] = whole["hash_sample"]
     else:
@@ -755,6 +757,8 @@ def suggest_update(
     data: pd.DataFrame | str | Path,
     recipe: Recipe | str | Path | dict,
     *,
+    accept: str | list[str] | None = None,
+    renames: dict[str, str] | None = None,
     out: str | Path | None = None,
     source: str | None = None,
     sheet: str | int | None = None,
@@ -766,14 +770,25 @@ def suggest_update(
     """Return a recipe patched to accommodate drift in ``data``, plus the drift report.
 
     Applies safe, mechanical patches: repoint a renamed column to its new source,
-    and teach ``parse_date`` any new date formats that appeared. Structural
-    additions are reported but not auto-adopted — those are a human's call.
+    and teach ``parse_date`` any new date formats that appeared. Everything else is
+    reported and left for you to accept, so the rest of the recipe, hand edits
+    included, survives a change in the source. No model is ever called.
+
+    ``accept`` names the findings you agree to, as ``"KIND"`` or ``"KIND:COLUMN"``:
+    ``new_column`` (planned with the rules and added), ``missing_column`` (removed with
+    its validations), ``dtype_change``, ``blank_column``, ``null_rate_change``,
+    ``format_drift`` and ``unmapped_spelling``. Findings you do not accept stay in
+    ``patched.meta["unresolved_drift"]`` and keep stopping replay.
+
+    ``renames`` maps an old header to its new one (``{"Qty": "Units"}``) where the names
+    are too different to match on their own.
 
     The recipe's recorded ``read:`` binding (sheet, delimiter, encoding, selection)
     is re-applied, so a workbook or ``;``-separated file is read the same way it was
     planned instead of reporting every column as drifted.
     """
     original = _resolve_recipe(recipe)
+    accepted = Acceptance(accept)  # a typo fails before any reading
     call = _read_binding(sheet, columns, nrows, skiprows, header_row)
     effective = {**(original.read or {}), **call}
     if isinstance(data, pd.DataFrame):
@@ -811,101 +826,12 @@ def suggest_update(
                 "Restore this projected header or specify the complete replacement projection "
                 "with columns= (CLI --columns) when running suggest again."
             )
-    patched = _patch_recipe_for_drift(original, report_, df)
+    patched = patch_recipe(original, report_, df, accept=accepted, renames=renames)
     if out is not None:
         from ._util import check_output_target
 
         patched.save(check_output_target(out, data if isinstance(data, (str, Path)) else None))
     return patched, report_
-
-
-def _patch_recipe_for_drift(recipe: Recipe, report: DriftReport, df: pd.DataFrame) -> Recipe:
-    from ._util import sample_non_null
-    from .detectors.dates import _infer_formats
-    from .drift import UNPARSED_DATES_KEY
-    from .fingerprint import fingerprint_dataframe
-    from .ops import parse_dates_to_datetime
-
-    patched = deepcopy(recipe)
-    changes: list[str] = []
-
-    # Keep the output schema stable, including references in validations and frame ops.
-    replacements: dict[str, str] = {}
-    for finding in report.by_kind("renamed_column"):
-        new_col = finding.column
-        if new_col is None:
-            continue
-        old_col = finding.evidence["source"]
-        col = patched.column(old_col)
-        if col is None:
-            col = ColumnRecipe(source=old_col)
-            patched.columns.append(col)
-        output = col.output_name
-        for op in col.ops:
-            if op.name == "extract_currency" and not op.params.get("to"):
-                op.params["to"] = f"{old_col}_currency"
-        col.source = new_col
-        col.rename_to = output if output != new_col else None
-        replacements[old_col] = new_col
-        changes.append(f"repointed {old_col!r} → {new_col!r}")
-
-    # Carry the old expectations across the header change. Learning them from
-    # the new batch here would also approve unrelated drift.
-    fp = patched.source_fingerprint
-    if replacements and fp:
-        if patched.read and "columns" in patched.read:
-            patched.read["columns"] = [replacements.get(c, c) for c in patched.read["columns"]]
-        fp["column_names"] = [replacements.get(c, c) for c in fp["column_names"]]
-        for field in ("dtypes", UNPARSED_DATES_KEY):
-            if field in fp:
-                fp[field] = {replacements.get(c, c): v for c, v in fp[field].items()}
-        report = detect_drift(df, patched)
-
-    # 2) new date formats -> extend the parse_date op
-    for finding in report.by_kind("format_drift"):
-        src = finding.column
-        if src is None:
-            continue
-        column = next((c for c in patched.columns if c.source == src), None)
-        if column is None:
-            continue
-        for op in column.ops:
-            if op.name != "parse_date" or src not in df.columns:
-                continue
-            existing = list(op.params.get("formats") or [])
-            # Learn formats only from the values the recipe cannot parse *today*.
-            # Inferring from the whole column would also "learn" a competing reading
-            # of values that already parse (03/03/2026 -> %m/%d/%Y) and break them.
-            values = [str(v) for v in sample_non_null(df[src])]
-            parsed = parse_dates_to_datetime(
-                pd.Series(values, dtype="object"),
-                existing,
-                dayfirst=bool(op.params.get("dayfirst", False)),
-                yearfirst=bool(op.params.get("yearfirst", False)),
-            )
-            unmatched = [v for v, ok in zip(values, parsed.notna().tolist(), strict=True) if not ok]
-            new_formats, unparsed = _infer_formats(unmatched, op.params.get("dayfirst"))
-            added = [f for f in new_formats if f not in existing]
-            if added:
-                op.params["formats"] = existing + added
-                changes.append(f"added date format(s) {added} to {src!r}")
-            if unparsed or (unmatched and not added):
-                changes.append(
-                    f"could not infer a date format for {unparsed or len(unmatched)} value(s) "
-                    f"in {src!r} (e.g. {unmatched[0]!r}); add one by hand"
-                )
-
-    remaining = detect_drift(df, patched)
-    if remaining.has_drift:
-        patched.meta["unresolved_drift"] = [
-            {"kind": f.kind, "column": f.column}
-            for f in remaining.findings if f.severity.rank >= Severity.WARNING.rank
-        ]
-    else:
-        patched.meta.pop("unresolved_drift", None)
-        patched.source_fingerprint = {**(fp or {}), **fingerprint_dataframe(df)}
-    patched.stamp_meta(patched_for_drift=changes or "no automatic patch applied")
-    return patched
 
 
 # re-export

@@ -1377,7 +1377,8 @@ def write_frame(
     overwrite: bool = False,
     **kwargs,
 ) -> Path:
-    """Write a dataframe, dispatching on file extension. Never writes the index.
+    """Write a dataframe, dispatching on file extension. Never writes the index: a named
+    one raises a :class:`CleanFrameWarning` (call ``reset_index()`` to keep it as columns).
 
     The frame is written to a temporary sibling and moved into place, so a failure
     part-way through leaves the previous file intact rather than a truncated one.
@@ -1396,6 +1397,14 @@ def write_frame(
     if not isinstance(df, pd.DataFrame):
         raise CleanFrameError(f"write_frame expects a DataFrame, got {type(df).__name__}.")
     path = check_output_target(path, source, overwrite=overwrite)
+    named = [str(n) for n in df.index.names if n is not None]
+    if named:
+        warnings.warn(
+            f"CleanFrame: the index {named} is not written to {path.name}. Call "
+            "reset_index() first to keep it as columns.",
+            CleanFrameWarning,
+            stacklevel=2,
+        )
     # From the name alone: an existing archive's contents never choose the output format.
     suffix, compression = split_suffix(path, probe=False)
     if compression is not None and suffix not in (*_CSV_SUFFIXES, *_JSON_SUFFIXES):
