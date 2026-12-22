@@ -65,6 +65,12 @@ def _ordered_formats(dayfirst: bool | None) -> list[str]:
     return list(COMMON_DATE_FORMATS)
 
 
+def _parses(values: pd.Series, fmt: str) -> pd.Series:
+    """Which values have this format. pandas 1.5 also reads a bare ISO date as one with a time."""
+    parsed = pd.to_datetime(values, format=fmt, errors="coerce").notna()
+    return parsed & values.str.contains(":", regex=False) if "%H" in fmt else parsed
+
+
 def _infer_formats(values: list[str], dayfirst: bool | None) -> tuple[list[str], int]:
     """Greedy minimal cover of ``values`` by common formats. Returns (formats, unparsed)."""
     dateish = [v for v in values if _looks_date(v)]
@@ -77,8 +83,7 @@ def _infer_formats(values: list[str], dayfirst: bool | None) -> tuple[list[str],
         pending = ser[~covered]
         if pending.empty:
             break
-        parsed = pd.to_datetime(pending, format=fmt, errors="coerce")
-        hit = parsed.notna()
+        hit = _parses(pending, fmt)
         if hit.any():
             kept.append(fmt)
             covered.loc[pending.index[hit.to_numpy()]] = True
@@ -90,8 +95,7 @@ def _infer_formats(values: list[str], dayfirst: bool | None) -> tuple[list[str],
         pending = ser[~covered]
         if pending.empty:
             break
-        parsed = pd.to_datetime(pending, format=fmt, errors="coerce")
-        covered.loc[pending.index[parsed.notna().to_numpy()]] = True
+        covered.loc[pending.index[_parses(pending, fmt).to_numpy()]] = True
     unparsed = int((~covered).sum())
     return kept, unparsed
 

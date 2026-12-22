@@ -290,12 +290,12 @@ def _is_pure_string(series: pd.Series) -> bool:
 def _keep_text_dtype(series: pd.Series, dtype) -> pd.Series:  # noqa: ANN001 - embedded in exports
     """Return cleaned text in the text dtype it came in with (``string``, Arrow text).
 
-    The text ops work cell by cell and give back ``object``. A result that is no longer
+    The text ops work cell by cell and give back ``object`` (or pandas 3's ``str``). A result that is no longer
     text (numbers, booleans, mixed cells) keeps the type the op gave it. Embedded
     verbatim in exported code.
     """
     if (
-        series.dtype != object
+        not (series.dtype == object or pd.api.types.is_string_dtype(series.dtype))
         or not pd.api.types.is_extension_array_dtype(dtype)
         or isinstance(dtype, pd.CategoricalDtype)
         or not pd.api.types.is_string_dtype(dtype)
