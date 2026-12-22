@@ -90,14 +90,17 @@ _INFINITY_RE = _re.compile(r"[+-]?inf(?:inity)?", _re.IGNORECASE)
 _WHOLE_NUMBER_RE = _re.compile(r"[+-]?[0-9]+")
 #: Past this a float64 cannot hold every whole number.
 _EXACT_INT = 2**53
+#: Whether ``read_csv`` reads floats exactly on its own.
+_EXACT_FLOATS = tuple(int(part) for part in pd.__version__.split(".")[:2]) >= (3, 1)
 
 
 def parser_options(kwargs: dict) -> dict[str, Any]:
     """``read_csv`` options that make a value's reading depend on the value alone.
 
     pandas types a large file in blocks by default, so one column can come back part
-    numbers and part text, cut where the blocks happened to end. Its default float
-    parser is also off by one in the last digit for about one value in five. Only the
+    numbers and part text, cut where the blocks happened to end. Before pandas 3.1 its
+    default float parser is also off in the last digit for about one value in seven
+    (3.1 made the exact parser the default and deprecated the option). Only the
     C parser takes these options (pandas raises if it then falls back to the Python
     one), so they are left out where the separator needs the Python parser.
     """
@@ -107,7 +110,7 @@ def parser_options(kwargs: dict) -> dict[str, Any]:
     if len(sep) != 1 or not sep.isascii():
         return {}
     options: dict[str, Any] = {"low_memory": False}
-    if kwargs.get("float_precision") is None:
+    if not _EXACT_FLOATS and kwargs.get("float_precision") is None:
         options["float_precision"] = "round_trip"
     return options
 
@@ -438,13 +441,14 @@ def _width_rows(lines: Iterator[str], delimiter: str) -> Iterator[list[str]]:
         yield row
 
 
-def _check_row_widths(path: Path, kwargs: dict, *, chunked: bool = False) -> None:
+def _check_row_widths(path: Path, kwargs: dict, *, chunked: bool = False) -> bool:
     """Check for surplus nonempty fields before pandas can discard them.
 
     A chunked parser can silently trim any record. A whole-frame parser can
     do so when the first record is wide, or when reading selected columns.
-    Keep accepting exports padded with trailing empty fields.
+    Exports padded with trailing empty fields are accepted: returns whether one was seen.
     """
+    padded = False
     delimiter = kwargs.get("sep") or ","
     skip = kwargs.get("skiprows") or []
     skipped = set(range(skip) if isinstance(skip, int) else skip)
@@ -492,6 +496,7 @@ def _check_row_widths(path: Path, kwargs: dict, *, chunked: bool = False) -> Non
                         f"{path.name}: data row {count} has {len(row)} fields but the header "
                         f"has {width}. Fix the extra field(s) to avoid losing values."
                     )
+                padded = padded or len(row) > width
                 # Without projection the whole-file parser rejects later
                 # overflow itself, unless a wide first row set its width.
                 if count == 1 and not chunked and "usecols" not in kwargs and len(row) <= width:
@@ -501,7 +506,8 @@ def _check_row_widths(path: Path, kwargs: dict, *, chunked: bool = False) -> Non
     except _csv.Error as exc:
         raise CleanFrameError(f"Could not verify field counts in {path.name}: {exc}.") from exc
     except (OSError, UnicodeError, LookupError):
-        return  # pandas reports the input failure with encoding and location.
+        pass  # pandas reports the input failure with encoding and location.
+    return padded
 
 
 def _padded_width(path: Path, kwargs: dict) -> int | None:
@@ -512,6 +518,10 @@ def _padded_width(path: Path, kwargs: dict) -> int | None:
         _check_row_widths(path, kwargs, chunked=True)
     except CleanFrameError:
         return None
+    return header_width(path, kwargs)
+
+
+def header_width(path: Path, kwargs: dict) -> int:
     options = {k: v for k, v in kwargs.items() if k in ("encoding", "sep", "skiprows", "index_col")}
     with pandas_source(path) as src:
         return len(pd.read_csv(src, nrows=0, **options, **parser_options(options)).columns)

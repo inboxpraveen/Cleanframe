@@ -56,6 +56,7 @@ from .dataio import (
     _refuse_empty_slice,
     _refuse_nul_bytes,
     float_needs_literals,
+    header_width,
     parser_options,
     text_to_int64,
 )
@@ -299,7 +300,9 @@ def _scan(
     date_ops = list(_date_ops(recipe)) if formats else []
     currencies: dict[str, set[str]] = {c.source: set() for c in recipe.columns if formats and c.currency}
     unparsed: dict[str, UnparsedDates] = {}
-    _check_row_widths(in_path, kwargs, chunked=True)
+    if _check_row_widths(in_path, kwargs, chunked=True) and "usecols" not in kwargs:
+        # pandas 3.1's chunked reader refuses the padding a whole-file read gets past.
+        kwargs["usecols"] = range(header_width(in_path, kwargs))
     scan_kwargs = {k: v for k, v in kwargs.items() if k != "dtype"}
     if kwargs.get("dtype") is str:  # text=True reads everything as text
         scan_kwargs["dtype"] = str

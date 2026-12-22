@@ -28,7 +28,7 @@ because the old value was wrong: see "Check before upgrading".
   holding two numbers.
 - `cast: int` is exact for `Decimal` and NumPy integers above 2^53.
 - Whole numbers above 2^53 in a column with blanks are read as `Int64` instead of a rounded
-  float. CSV floats are read to the last digit; pandas' default parser is off by one there
+  float. CSV floats are read to the last digit; before pandas 3.1 its default parser is off by one there
   for some values.
 - Output named `.xlsm` is refused, and a cleaned workbook must be named `.xlsx`: the bytes
   written were never a valid `.xlsm`, `.csv` or anything else.

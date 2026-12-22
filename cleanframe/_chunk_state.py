@@ -186,6 +186,14 @@ def _max_share() -> float:
     return _util._UNIQUE_MAP_MAX_SHARE
 
 
+def _old_nullable_map() -> bool:
+    """Whether mapping a nullable integer column with a blank keeps the integers as objects.
+
+    pandas 1.5 does; from 2.0 the function is given floats.
+    """
+    return pd.Series(pd.array([1, None], dtype="Int64")).map(lambda v: v).dtype == object
+
+
 def _whole_dtype(op: str, outcomes: set[_Outcome]) -> str | None:
     """The whole-file type for chunks that disagree; ``""`` if they do not really, ``None`` if unknown."""
     filled = {o for o in outcomes if not o.blank}
@@ -194,12 +202,12 @@ def _whole_dtype(op: str, outcomes: set[_Outcome]) -> str | None:
     if not filled:
         return ""
     if op not in ("round", "fill_na") and all(o.source == "Int64" for o in outcomes) and (
-        dtypes <= {*_NUMBERS, "Int64"}
+        dtypes <= {*_NUMBERS, "Int64"} or _old_nullable_map() and dtypes <= {*_NUMBERS, "Int64", "object"}
     ):
         # Mapping a nullable integer column gives whole numbers without a blank and
         # decimals with one, unless a decimal would round a value (_util.holds_large_ints).
         if not any(o.large for o in outcomes):
-            return "float64"
+            return "object" if _old_nullable_map() else "float64"
         # A mapping may give fractions, which Int64 cannot hold beside the whole numbers.
         return "Int64" if all(o.blank or o.values in ("int64", "Int64") for o in outcomes) else None
     if op == "null" and all(o.source == "int64" for o in outcomes):
@@ -223,7 +231,7 @@ def _whole_dtype(op: str, outcomes: set[_Outcome]) -> str | None:
         return "object" if kinds <= {*_NUMBERS, "bool", "Int64"} else None
     if op == "round":
         kinds = {"float64" if o.blank else o.dtype for o in outcomes}
-        if kinds <= {*_NUMBERS, "bool"}:  # to_numeric reads True as 1
+        if kinds <= {*_NUMBERS, "bool", "float16"}:  # to_numeric reads True as 1
             return "float64" if "float64" in kinds else "int64"
         return "Float64" if dtypes == {"Int64", "Float64"} else None  # nullable text input
     if dtypes <= _NUMBERS:

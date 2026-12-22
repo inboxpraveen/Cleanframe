@@ -16,6 +16,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ._util import DEFAULT_MAX_DIFF_CHANGES, holds_large_ints
@@ -32,6 +33,9 @@ def _equal(a: Any, b: Any) -> bool:
     if isinstance(a, float) and isinstance(b, float):
         if math.isnan(a) and math.isnan(b):
             return True
+    # NumPy before 2 compares its own integers with a float as floats.
+    a = int(a) if isinstance(a, np.integer) else a
+    b = int(b) if isinstance(b, np.integer) else b
     try:
         return bool(a == b)
     except Exception:  # noqa: BLE001 - exotic types compare unequal
@@ -72,6 +76,8 @@ def _changed_mask(before: pd.Series, after: pd.Series) -> pd.Series:
         if _needs_exact_compare(before, after):
             raise TypeError("exact per-element comparison required")
         equal = (before.to_numpy() == after.to_numpy())
+        if not isinstance(equal, np.ndarray):  # NumPy before 1.25 gives up on a pd.NA
+            raise TypeError("exact per-element comparison required")
     except Exception:  # noqa: BLE001 - dtype mismatch -> fall back element-wise
         equal = pd.Series(
             [_equal(b, a) for b, a in zip(before.tolist(), after.tolist(), strict=True)],
