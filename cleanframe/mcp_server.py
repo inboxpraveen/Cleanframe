@@ -182,8 +182,14 @@ def serve(plugins: Iterable[str] = (), *, discover: bool = True) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Console entry point (``cleanframe-mcp``)."""
+    from .plugins import set_discovery
+
     args = _parser().parse_args(argv)
-    return serve(args.plugin, discover=not args.no_plugins)
+    discovery = set_discovery(not args.no_plugins)
+    try:
+        return serve(args.plugin, discover=not args.no_plugins)
+    finally:
+        set_discovery(discovery)
 
 
 __all__ = ["build_server", "serve", "main", "INSTRUCTIONS", "INSTALL_HINT", "SERVER_NAME"]
