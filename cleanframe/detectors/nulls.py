@@ -20,12 +20,12 @@ from ..ops import DEFAULT_NA_TOKENS, EXCEL_ERROR_TOKENS
 from ..types import Op, Severity
 from .base import DetectorContext, detector
 
-_NA_LOOKUP = {t.strip().casefold() for t in DEFAULT_NA_TOKENS if t}
+_NA_LOOKUP = {t.strip().casefold() for t in DEFAULT_NA_TOKENS}
 _EXCEL_ERRORS = {t.casefold() for t in EXCEL_ERROR_TOKENS}
 #: Tokens that are frequently *legitimate* data (an allergy of "none", a status of
 #: "unknown", a placeholder "-"). We surface these for review but do NOT auto-convert
 #: them below strict review, so a real category is never silently turned into NaN.
-_AMBIGUOUS_NA = {"none", "nil", "-", "--", "?", "unknown"}
+_AMBIGUOUS_NA = {"", "none", "nil", "-", "--", "?", "unknown"}
 
 
 @detector("nulls", priority=20)
@@ -51,7 +51,7 @@ def detect_nulls(series: pd.Series, ctx: DetectorContext) -> Issues:
                 v for v in disguised if v.strip().casefold() not in ambiguous_tokens
             )
             ambiguous = sorted(v for v in disguised if v.strip().casefold() in ambiguous_tokens)
-            # Unambiguous null tokens ('', 'n/a', 'null', …) — safe to convert.
+            # Unambiguous null tokens ('n/a', 'null', …) — safe to convert.
             if unambiguous:
                 n = sum(disguised[t] for t in unambiguous)
                 errors = [t for t in unambiguous if t.strip().casefold() in _EXCEL_ERRORS]

@@ -38,6 +38,7 @@ from ._numparse import (
     parse_plain_number,
     split_number_unit,
 )
+from ._phoneparse import normalize_phone_text
 from ._textparse import (
     check_currency_text,
     detect_currency_text,
@@ -46,7 +47,7 @@ from ._textparse import (
     normalize_unicode_text,
     title_case_text,
 )
-from ._util import is_pure_string, map_pure, safe_compile_regex
+from ._util import holds_large_ints, is_pure_string, map_pure, safe_compile_regex
 from .errors import OpError, RecipeError
 from .types import Op
 
@@ -286,6 +287,42 @@ def _is_pure_string(series: pd.Series) -> bool:
     return is_pure_string(series)
 
 
+def _keep_text_dtype(series: pd.Series, dtype) -> pd.Series:  # noqa: ANN001 - embedded in exports
+    """Return cleaned text in the text dtype it came in with (``string``, Arrow text).
+
+    The text ops work cell by cell and give back ``object`` (or pandas 3's ``str``). A result that is no longer
+    text (numbers, booleans, mixed cells) keeps the type the op gave it. Embedded
+    verbatim in exported code.
+    """
+    if (
+        not (series.dtype == object or pd.api.types.is_string_dtype(series.dtype))
+        or not pd.api.types.is_extension_array_dtype(dtype)
+        or isinstance(dtype, pd.CategoricalDtype)
+        or not pd.api.types.is_string_dtype(dtype)
+        or pd.api.types.infer_dtype(series, skipna=True) not in ("string", "empty")
+    ):
+        return series
+    return series.astype(dtype)
+
+
+def _map_text(series, fn):
+    """Apply ``fn`` to string cells only; numbers, booleans and missing cells stay as they are.
+
+    Object columns avoid ``Series.map``: it re-infers the dtype, so a column of ``5`` and
+    ``"n/a"`` would come back as floats. Embedded verbatim in exported code.
+    """
+    if series.dtype == object:
+        return pd.Series(
+            [fn(v) if isinstance(v, str) else v for v in series],
+            index=series.index,
+            dtype=object,
+            name=series.name,
+        )
+    if holds_large_ints(series):
+        return series  # no text in it, and Series.map would round the numbers
+    return series.map(lambda v: fn(v) if isinstance(v, str) else v)
+
+
 def _apply_str(
     series: pd.Series, fn: Callable[[str], Any], vec: Callable[[pd.Series], pd.Series] | None = None
 ) -> pd.Series:
@@ -299,16 +336,7 @@ def _apply_str(
     """
     if vec is not None and _is_pure_string(series):
         return vec(series)
-    if pd.api.types.is_object_dtype(series.dtype):
-        # Avoid Series.map(): pandas >= 3 infers StringDtype for pure-string object
-        # columns and rewrites None→nan, which would diverge from the .str fast-path.
-        return pd.Series(
-            [fn(v) if isinstance(v, str) else v for v in series],
-            index=series.index,
-            dtype=object,
-            name=series.name,
-        )
-    return series.map(lambda v: fn(v) if isinstance(v, str) else v)
+    return _map_text(series, fn)
 
 
 # ---------------------------------------------------------------------------
@@ -599,7 +627,8 @@ def _fill_needs_object(dtype, value):
     """True when pandas stores ``value`` in a column of ``dtype`` by turning it into object.
 
     That is ``''`` or ``True`` into a float column, ``0`` into text or dates, ``'unknown'``
-    into dates. Other extension dtypes (``Int64``, ``category``) refuse instead, as before.
+    into dates, and a fraction or text into ``Int64``. Other extension dtypes (``category``)
+    refuse instead, as before.
     """
     if isinstance(dtype, pd.StringDtype):
         return not isinstance(value, str)
@@ -607,6 +636,9 @@ def _fill_needs_object(dtype, value):
         if isinstance(value, datetime.datetime):
             return value.tzinfo is None
         return _parse_text(value, pd.Timestamp) is None
+    if str(dtype) == "Int64":
+        whole = isinstance(value, (int, float, np.number)) and not isinstance(value, bool)
+        return not (whole and float(value).is_integer() and abs(value) < 2**63)
     if not isinstance(dtype, np.dtype) or dtype.kind in "bO":
         return False
     if isinstance(value, (bool, np.bool_)):
@@ -635,7 +667,13 @@ def _fill_missing(series, value):
     """
     missing_value = value is None or (isinstance(value, float) and value != value)
     if not missing_value and series.isna().any() and _fill_needs_object(series.dtype, value):
+        whole = str(series.dtype) == "Int64"
+        missing = series.isna()
         series = series.astype(object)
+        if whole:
+            # Set in place: pandas < 3 would make fillna's result one float type again.
+            series[missing] = value
+            return series
     return series.fillna(value)
 
 
@@ -690,46 +728,8 @@ def _coerce_normalize_phone(raw: Any) -> dict:
     raise RecipeError("Op 'normalize_phone' expects a country code or mapping.")
 
 
-#: A trailing extension is not part of the number; fusing it corrupts both.
-_PHONE_EXT_RE = re.compile(r"[\s,;]*(?:ext|extn|x|#)\.?\s*\d+\s*$", re.IGNORECASE)
-
-
-def _phone_text(value: Any) -> str:
-    """Stringify a phone cell without inventing digits.
-
-    A phone column holding one blank cell is read as float64, and ``str(9876543210.0)``
-    would append a spurious trailing zero once the dot is stripped.
-    """
-    if isinstance(value, float) and float(value).is_integer():
-        return str(int(value))
-    return str(value)
-
-
 def _normalize_phone_scalar(value: Any, default_cc: str | None) -> Any:
-    if _is_na(value):
-        return value
-    if isinstance(value, bool):
-        return np.nan
-    s = _PHONE_EXT_RE.sub("", _phone_text(value))
-    had_plus = s.strip().startswith("+")
-    digits = re.sub(r"\D", "", s)
-    if not digits:
-        return np.nan
-    if had_plus:
-        return "+" + digits
-    if digits.startswith("00"):
-        # International call prefix: 0044 20 7946 0958 is +44 20 7946 0958, whatever
-        # the default country code is.
-        return "+" + digits[2:] if digits[2:] else np.nan
-    if default_cc:
-        cc = re.sub(r"\D", "", str(default_cc))
-        if cc and digits.startswith(cc):
-            return "+" + digits
-        local = digits.lstrip("0")
-        if len(local) < 7:
-            return digits  # too short to be a phone number: never invent a country code
-        return "+" + cc + local
-    return digits
+    return value if _is_na(value) else normalize_phone_text(value, default_cc)
 
 
 @register_op(
@@ -798,7 +798,8 @@ def parse_number(
     NaN. Configure ``decimal``/``thousands`` for European formats.
     """
     syms = [str(s) for s in (symbols or [])]
-    return map_pure(series, lambda v: _parse_number_scalar(v, decimal, thousands, syms))
+    out = map_pure(series, lambda v: _parse_number_scalar(v, decimal, thousands, syms))
+    return out.astype("float64")  # mapping a categorical column gives categories
 
 
 #: Every accepted ``cast`` target. A typo here used to load and fail at replay.
@@ -866,6 +867,8 @@ def cast(series: pd.Series, to: str) -> pd.Series:
                 return pd.NA
             if isinstance(v, bool):
                 return v
+            if not isinstance(v, str) and v in (0, 1):
+                return bool(v)  # a blank makes a column of 1 and 0 arrive as 1.0 and 0.0
             token = str(v).strip().casefold()
             if token in _TRUE_TOKENS:
                 return True
@@ -1521,6 +1524,8 @@ def normalize_unit(
             return np.nan, unit
         return amount * UNIT_FAMILIES[family][unit] / target_factor, unit
 
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        series = series.astype(object)  # tuples would become a MultiIndex of categories
     pairs = map_pure(series, cell).tolist()
     amounts = [p[0] for p in pairs]
     units = [p[1] for p in pairs]

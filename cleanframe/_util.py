@@ -11,9 +11,12 @@ bounded sampling for large columns, regex length guards, and CSV formula escapin
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
-import tempfile
+import secrets
+import stat
+import unicodedata
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -25,6 +28,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from . import _chunk_state
 from .errors import CleanFrameError, CleanFrameWarning, OutputError
 
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -82,19 +86,83 @@ def map_pure(series: pd.Series, fn: Callable[[Any], Any]) -> pd.Series:
     would have) and fanned back out by position. Missing cells use ``fn(NaN)``, as the
     plain map would. Anything that is not an all-``str`` object column, or that has
     little repetition, takes the ordinary path.
+
+    In a streamed replay every chunk of a long file takes the per-value path, as the
+    whole file does (the trailing ``fn(NaN)`` makes whole numbers decimals), and results
+    are remembered from one chunk to the next.
     """
-    n = len(series)
-    if n < _UNIQUE_MAP_MIN_ROWS or not is_pure_string(series):
+    state = _chunk_state.current()
+    if state is not None and state.cell_by_cell:
+        return pd.Series([fn(v) for v in series], index=series.index, dtype=object, name=series.name)
+    if state is None:
+        return map_cells(series, fn)
+    if holds_large_ints(series):
+        return _map_ints(series, fn)
+    if state.rows < _UNIQUE_MAP_MIN_ROWS or not is_pure_string(series):
         return series.map(fn)
     codes, uniques = pd.factorize(series)
-    if len(uniques) > n * _UNIQUE_MAP_MAX_SHARE:
+    return _map_distinct(series, state.cached(fn), codes, uniques)
+
+
+def map_cells(series: pd.Series, fn: Callable[[Any], Any]) -> pd.Series:
+    """:func:`map_pure` for a whole column. Exported code embeds it with its helpers."""
+    if holds_large_ints(series):
+        return _map_ints(series, fn)
+    if len(series) < _UNIQUE_MAP_MIN_ROWS or not is_pure_string(series):
         return series.map(fn)
-    probe = pd.Series([*uniques, np.nan], dtype=object)
-    mapped = probe.map(fn)
+    codes, uniques = pd.factorize(series)
+    if len(uniques) > len(series) * _UNIQUE_MAP_MAX_SHARE:
+        return series.map(fn)
+    return _map_distinct(series, fn, codes, uniques)
+
+
+def _map_distinct(series: pd.Series, fn: Callable[[Any], Any], codes: Any, uniques: Any) -> pd.Series:
+    mapped = pd.Series([*uniques, np.nan], dtype=object).map(fn)
     out = mapped.iloc[codes]  # a code of -1 (missing) selects the trailing fn(NaN) result
     out.index = series.index
     out.name = series.name
     return out
+
+
+def holds_large_ints(series: pd.Series) -> bool:
+    """True for a nullable integer column with a blank and a value a float64 rounds.
+
+    ``Series.map`` hands such a column to the function as floats, so
+    ``9007199254740993`` arrives as its neighbour. Smaller values survive that.
+    """
+    dtype = series.dtype
+    if not (pd.api.types.is_extension_array_dtype(dtype) and pd.api.types.is_integer_dtype(dtype)):
+        return False
+    present = series.dropna()
+    if not len(present) or len(present) == len(series):
+        return False
+    return bool(present.max() >= 2**53 or present.min() <= -(2**53))
+
+
+def _map_ints(series: pd.Series, fn: Callable[[Any], Any]) -> pd.Series:
+    """``series.map(fn)`` on exact integers; a result of whole numbers keeps the type."""
+    cells = [fn(np.nan if v is pd.NA else int(v)) for v in series]
+    out = pd.Series(cells, index=series.index, dtype=object, name=series.name)
+    if pd.api.types.infer_dtype(out, skipna=True) == "integer":
+        return out.astype(series.dtype)
+    # Whole numbers beside fractions stay as they are: one float type would round them.
+    return out if pd.api.types.infer_dtype(out, skipna=True) == "mixed-integer-float" else out.infer_objects()
+
+
+def blankable(series: pd.Series) -> pd.Series:
+    """``series`` ready to have cells blanked, without changing the others.
+
+    Whole numbers that a float64 would round become nullable. Booleans become objects, as
+    pandas did itself until version 3 made it an error.
+    """
+    if series.dtype == bool:
+        return series.astype(object)
+    kind = getattr(series.dtype, "kind", "")
+    if not isinstance(series.dtype, np.dtype) or kind not in "iu" or not len(series):
+        return series
+    if series.max() < 2**53 and series.min() > -(2**53):
+        return series
+    return series.astype("Int64" if kind == "i" else "UInt64")
 
 
 def is_string_like(series: pd.Series) -> bool:
@@ -141,15 +209,31 @@ def canonicalize_dtype(dtype: Any) -> str:
 
 
 def snake_case(name: str) -> str:
-    """``"Customer Name"`` / ``"CustomerName"`` / ``"Amt (INR)"`` -> ``customer_name`` / ``amt_inr``."""
+    """``"Customer Name"`` / ``"CustomerName"`` / ``"Amt (INR)"`` -> ``customer_name`` / ``amt_inr``.
+
+    Letters of every script are kept: ``"Größe"`` -> ``größe``.
+    """
     text = _CAMEL_RE.sub("_", str(name))
-    text = _NON_ALNUM_RE.sub("_", text)
+    if text.isascii():
+        text = _NON_ALNUM_RE.sub("_", text)
+    else:
+        text = "".join(c if _is_word_char(c) else " " for c in unicodedata.normalize("NFC", text))
+        text = "_".join(text.split())
     return text.strip("_").lower()
+
+
+def _is_word_char(c: str) -> bool:
+    """A letter, a digit, or a mark that belongs to one (Devanagari vowel signs, accents)."""
+    return c.isalnum() or unicodedata.category(c)[0] == "M"
 
 
 def normalize_key(value: str) -> str:
     """Aggressive normalisation for equality-style comparison (case/space/punct-insensitive)."""
-    return _NON_ALNUM_RE.sub("", str(value)).casefold()
+    text = str(value)
+    if text.isascii():
+        return _NON_ALNUM_RE.sub("", text).casefold()
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(c for c in text if _is_word_char(c))
 
 
 def token_set(name: str) -> set[str]:
@@ -165,9 +249,8 @@ def similarity(a: str, b: str) -> float:
     """
     sa, sb = snake_case(a), snake_case(b)
     if not sa and not sb:
-        # Neither has an ASCII letter or digit (``दिल्ली``, ``名前``, ``?``): compare the
-        # text itself. Calling every such pair identical made different non-Latin names
-        # a perfect match.
+        # Neither has a letter or digit (``?``, ``#``): compare the text itself, or every
+        # such pair would be a perfect match.
         ca, cb = str(a).strip().casefold(), str(b).strip().casefold()
         if ca == cb:
             return 1.0
@@ -199,15 +282,20 @@ def best_match(target: str, candidates: list[str]) -> tuple[str | None, float]:
 
 
 def looks_like_code_values(values: Any) -> bool:
-    """True when the values are short all-caps codes, where ``NA`` is Namibia.
+    """True when nearly all values are short codes, where ``NA`` is data.
 
-    Used to decide whether a null-looking token is really a null: in a country or
-    currency column it is data, and turning it into NaN is a silent loss.
+    ``NA`` is Namibia among country codes, North America next to ``EMEA`` and ``APAC``, and
+    ``Na`` is sodium. Used to decide whether a null-looking token is really a null: turning
+    a code into NaN is a silent loss.
     """
     tokens = [v.strip() for v in values if isinstance(v, str) and v.strip()]
     if len(tokens) < 3:
         return False
-    return all(len(t) <= 3 and t.isalpha() and t.isupper() for t in tokens)
+    codes = sum(
+        t.isalpha() and ((len(t) <= 5 and t.isupper()) or (len(t) <= 2 and t.istitle()))
+        for t in tokens
+    )
+    return codes >= 0.9 * len(tokens)
 
 
 def sample_non_null(series: pd.Series, cap: int = DETECTOR_SAMPLE_CAP) -> list[Any]:
@@ -463,15 +551,42 @@ def load_yaml(text: str, *, error: type = CleanFrameError, what: str = "input"):
         raise error(f"Invalid {what} YAML: {exc}") from exc
 
 
+def _create_staging(path: Path) -> Path:
+    """A new empty file beside ``path``, with the permissions ``path`` has or would get.
+
+    An existing target keeps its mode (always writable by its owner, who is about to
+    write it). A new one gets what ``open(path, "w")`` gives: the system applies the
+    umask, which cannot be read without changing it for every thread.
+    """
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode) | stat.S_IRUSR | stat.S_IWUSR
+    except OSError:
+        mode = None
+    while True:
+        tmp = path.parent / f".cf-{secrets.token_hex(8)}{path.suffix}"
+        try:
+            if mode is None:
+                open(tmp, "xb").close()
+            else:  # private until it has the target's mode
+                os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            continue
+        if mode is not None and os.name != "nt":
+            with contextlib.suppress(OSError):  # a filesystem without permissions
+                os.chmod(tmp, mode)
+        return tmp
+
+
 @contextmanager
 def temporary_sibling(path: Path) -> Iterator[Path]:
-    """Reserve a private staging file on the target filesystem for one writer."""
+    """Reserve a staging file on the target filesystem for one writer.
+
+    It is moved over ``path``, so it carries the permissions the output should have.
+    """
     try:
-        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".cf-", suffix=path.suffix)
-        os.close(fd)
+        tmp = _create_staging(path)
     except OSError as exc:
         raise OutputError(f"Could not stage output for {path}: {exc}") from exc
-    tmp = Path(name)
     try:
         yield tmp
     finally:
@@ -520,6 +635,8 @@ __all__ = [
     "safe_compile_regex",
     "sanitize_csv_value",
     "is_pure_string",
+    "blankable",
+    "map_cells",
     "map_pure",
     "sanitize_dataframe_for_csv",
     "sanitize_dataframe_for_spreadsheet",

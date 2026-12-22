@@ -19,9 +19,15 @@ from typing import Any
 
 import pandas as pd
 
-from ._util import best_match, canonicalize_dtype, similarity
+from ._util import best_match, canonicalize_dtype, normalize_key, similarity
 from .errors import CleanFrameError
-from .fingerprint import DEFAULT_SAMPLE_ROWS, fingerprint_dataframe
+from .fingerprint import (
+    DEFAULT_SAMPLE_ROWS,
+    NULL_SHARE_KEY,
+    blank_count,
+    fingerprint_dataframe,
+    null_shares,
+)
 from .llm import _sketch
 from .ops import observed_currencies, parse_dates_to_datetime
 from .recipe import Recipe
@@ -45,6 +51,9 @@ class DriftFinding:
 class DriftReport:
     findings: list[DriftFinding] = field(default_factory=list)
     source: str | None = None
+    #: How much larger each column's share of blanks is than when the recipe was planned
+    #: (columns that grew only). ``None`` when the recipe does not record the shares.
+    null_increase: dict[str, float] | None = None
     recovery: str = "Run `cleanframe suggest <file> --recipe <recipe.yaml> --update` to review a patch."
 
     @property
@@ -133,7 +142,10 @@ def detect_drift(df: pd.DataFrame, recipe: Recipe, *, source: str | None = None)
                     message=f'Column "{col}" is new and unrecognised',
                     severity=Severity.WARNING,
                     column=col,
-                    suggestion="Confirm the new column is expected, or drop/ignore it before apply.",
+                    suggestion=(
+                        "Confirm the new column is expected, then accept it with "
+                        f"`suggest --update --accept new_column:{col}`, or drop it before apply."
+                    ),
                     evidence={},
                 )
             )
@@ -154,24 +166,14 @@ def detect_drift(df: pd.DataFrame, recipe: Recipe, *, source: str | None = None)
             )
         )
 
-    # -- dtype changes (canonical families — object vs str is not drift) -
-    for col in actual_cols:
-        if col not in expected_dtypes:
-            continue
-        was = expected_dtypes[col]
-        now = str(df[col].dtype)
-        if canonicalize_dtype(was) == canonicalize_dtype(now):
-            continue
-        report.findings.append(
-            DriftFinding(
-                kind="dtype_change",
-                message=f'Column "{col}" changed dtype ({was} → {now})',
-                severity=Severity.WARNING,
-                column=col,
-                suggestion="Re-plan or update casts if ops assume the old dtype.",
-                evidence={"was": was, "now": now},
-            )
-        )
+    # -- dtype changes, blank columns and null rates --------------------
+    add_shape_findings(
+        report, fp, expected_dtypes,
+        {str(c): str(df[c].dtype) for c in df.columns},
+        {str(c): blank_count(df[c]) for c in df.columns},
+        len(df),
+        {c for c in planned_int64(recipe) if c in actual_cols and has_fraction(df[c])},
+    )
 
     # -- content fingerprint (row_count / hash_sample) ------------------
     _detect_content_drift(df, fp, report)
@@ -179,7 +181,231 @@ def detect_drift(df: pd.DataFrame, recipe: Recipe, *, source: str | None = None)
     # -- value-level format drift (declared parse_date formats) --------
     _detect_format_drift(df, recipe, report)
 
+    # -- new spellings of mapped categories ----------------------------
+    add_spelling_findings(
+        report, recipe,
+        {c: distinct_text(df[c]) for c in category_columns(recipe) if c in df.columns},
+    )
+
     return report
+
+
+#: A blank column stops replay only if it was at least this filled when planned, and the
+#: batch is large enough that an all-blank column is not a coincidence.
+_USUALLY_FILLED = 0.5
+_BLANK_MIN_ROWS = 10
+
+
+def null_baseline(fp: dict) -> dict[str, float] | None:
+    """The recorded share of blanks per column, or ``None`` if the recipe has none (pre-0.9)."""
+    raw = fp.get(NULL_SHARE_KEY)
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, float] = {}
+    for column, share in raw.items():
+        try:
+            out[str(column)] = float(share)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def planned_int64(recipe: Recipe) -> set[str]:
+    """Source columns whose recorded type is the nullable ``Int64``."""
+    dtypes = (recipe.source_fingerprint or {}).get("dtypes") or {}
+    return {str(c) for c, dtype in dtypes.items() if str(dtype) == "Int64"}
+
+
+def has_fraction(series: pd.Series) -> bool:
+    """Whether a float column holds a value that is not a whole number."""
+    if not pd.api.types.is_float_dtype(series.dtype):
+        return False
+    values = series.dropna()
+    return bool((values % 1 != 0).any())
+
+
+def add_shape_findings(
+    report: DriftReport,
+    fp: dict,
+    expected: dict[str, str],
+    actual: dict[str, str],
+    blanks: dict[str, int],
+    rows: int,
+    fractional: set[str],
+) -> None:
+    """Compare column types and shares of blanks with the plan (whole and streamed replay).
+
+    Types are compared by family, so ``object`` vs ``str`` is not drift. When the recipe
+    records its shares of blanks, two more things are known: a column that is entirely
+    blank has no type to compare (a CSV reads it as float), and whole numbers in a
+    column planned as decimals are the same values, not a new type.
+
+    A CSV column of whole numbers with blanks is float64, or ``Int64`` when a float
+    would round one of them, so a change between those two says nothing by itself.
+    ``fractional`` names the columns planned as ``Int64`` that hold a fraction now.
+    """
+    baseline = null_baseline(fp)
+    now_shares = null_shares(blanks, rows)
+    if baseline is not None:
+        report.null_increase = {
+            col: round(share - baseline.get(col, 0.0), 4)
+            for col, share in now_shares.items()
+            if col in expected and share > baseline.get(col, 0.0)
+        }
+    for col, now in actual.items():
+        if col not in expected:
+            continue
+        was = expected[col]
+        changed = canonicalize_dtype(was) != canonicalize_dtype(now)
+        before = None if baseline is None else baseline.get(col, 0.0)
+        share = now_shares.get(col, 0.0)
+        if before is not None and share == 1.0:
+            if before < 1.0:
+                stops = before <= _USUALLY_FILLED and (rows >= _BLANK_MIN_ROWS or changed)
+                report.findings.append(
+                    DriftFinding(
+                        kind="blank_column",
+                        message=(
+                            f'Column "{col}" is entirely blank '
+                            f"({before:.0%} blank when the recipe was planned)"
+                        ),
+                        severity=Severity.WARNING if stops else Severity.INFO,
+                        column=col,
+                        suggestion=(
+                            "Check whether the source stopped filling it. If a blank column is "
+                            f"expected, accept it with `suggest --update --accept blank_column:{col}`."
+                        ),
+                        evidence={"was": before, "now": 1.0},
+                    )
+                )
+            continue
+        if changed:
+            family = (canonicalize_dtype(was), canonicalize_dtype(now))
+            same_values = (
+                (family == ("float", "int") and before is not None and before < 1.0)
+                or (family[0] == "float" and now == "Int64")
+                or (was == "Int64" and family[1] == "float" and col not in fractional)
+            )
+            report.findings.append(
+                DriftFinding(
+                    kind="dtype_change",
+                    message=f'Column "{col}" changed dtype ({was} → {now})',
+                    severity=Severity.INFO if same_values else Severity.WARNING,
+                    column=col,
+                    suggestion=(
+                        "Every number in this file is whole; the values are unchanged."
+                        if same_values
+                        else "Re-plan or update casts if ops assume the old dtype, or accept the new "
+                        f"type with `suggest --update --accept dtype_change:{col}`."
+                    ),
+                    evidence={"was": was, "now": now},
+                )
+            )
+        n = blanks.get(col, 0)
+        # The same threshold as unparsed dates: at least 3 cells, over twice the usual share.
+        if before is not None and n >= 3 and share > max(2 * before, before + 0.05):
+            report.findings.append(
+                DriftFinding(
+                    kind="null_rate_change",
+                    message=f'Column "{col}" is {share:.0%} blank ({before:.0%} when the recipe was planned)',
+                    severity=Severity.INFO,
+                    column=col,
+                    suggestion="Stop a batch on this with QualityGate(max_null_increase=...).",
+                    evidence={"was": before, "now": share},
+                )
+            )
+
+
+#: Distinct values looked at per category column. Past this the column is free text.
+_MAX_SPELLINGS = 5_000
+
+
+def category_columns(recipe: Recipe) -> list[str]:
+    return [c.source for c in recipe.columns if any(op.name == "normalize_values" for op in c.ops)]
+
+
+def distinct_text(series: pd.Series) -> set[str]:
+    values = series.dropna()
+    try:
+        return {v for v in values.unique() if isinstance(v, str)}
+    except TypeError:  # unhashable cells
+        return set()
+
+
+def add_spelling_findings(report: DriftReport, recipe: Recipe, seen: dict[str, set[str]]) -> None:
+    """Report new spellings of a label the recipe already maps to (``PUNE`` for ``Pune``).
+
+    The recipe's own ops run on the distinct values, so a spelling a later casing op
+    fixes is not reported. Only case, spacing and punctuation differences count: whether
+    ``Poona`` is ``Pune`` is not something a rule can know.
+    """
+    for column in category_columns(recipe):
+        values = seen.get(column) or set()
+        if not values or len(values) > _MAX_SPELLINGS:
+            continue
+        mapping = _unmapped(recipe, column, sorted(values))
+        if not mapping:
+            continue
+        example, target = next(iter(mapping.items()))
+        report.findings.append(
+            DriftFinding(
+                kind="unmapped_spelling",
+                message=(
+                    f'{len(mapping)} spelling(s) in "{column}" are not in the recipe\'s mapping '
+                    f"({example!r} looks like {target!r})"
+                ),
+                severity=Severity.INFO,
+                column=column,
+                suggestion=(
+                    "Add them to normalize_values with "
+                    f"`suggest --update --accept unmapped_spelling:{column}`."
+                ),
+                evidence={"mapping": mapping},
+            )
+        )
+
+
+def _unmapped(recipe: Recipe, column: str, values: list[str]) -> dict[str, str]:
+    from .detectors.categories import _skeleton
+    from .errors import CleanFrameError
+    from .ops import apply_column_op
+
+    col = recipe.column(column)
+    assert col is not None
+    at = next(i for i, op in enumerate(col.ops) if op.name == "normalize_values")
+    targets = sorted({v for v in (col.ops[at].params.get("map") or {}).values() if isinstance(v, str)})
+    if not targets:
+        return {}
+
+    def run(cells: list[Any], ops: list[Any]) -> list[Any]:
+        series = pd.Series(cells, dtype=object)
+        for op in ops:
+            series = apply_column_op(op, series).series
+        return series.tolist()
+
+    try:
+        reached = run(values, col.ops[:at])
+        final = run(reached, col.ops[at:])
+        known = dict(zip(targets, run(list(targets), col.ops[at + 1 :]), strict=True))
+    except CleanFrameError:
+        return {}
+
+    def key(value: str) -> tuple[str, str]:
+        return normalize_key(value), _skeleton(value)
+
+    by_key: dict[tuple[str, str], set[str]] = {}
+    for target in targets:
+        if normalize_key(target):
+            by_key.setdefault(key(target), set()).add(target)
+    outputs = {v for v in known.values() if isinstance(v, str)}
+    found: dict[str, str] = {}
+    for value, out in zip(reached, final, strict=True):
+        if not isinstance(value, str) or not isinstance(out, str) or out in outputs:
+            continue
+        match = by_key.get(key(value), set())
+        if len(match) == 1:
+            found[value] = next(iter(match))
+    return dict(sorted(found.items()))
 
 
 def _detect_content_drift(df: pd.DataFrame, fp: dict, report: DriftReport) -> None:
@@ -299,19 +525,24 @@ def unparsed_dates(series: pd.Series, op: Any) -> UnparsedDates:
     return out
 
 
-def learn_unparsed_dates(df: pd.DataFrame, recipe: Recipe) -> None:
+def learn_unparsed_dates(
+    df: pd.DataFrame, recipe: Recipe, columns: set[str] | None = None
+) -> None:
     """Record in the fingerprint what the recipe's date formats leave unparsed today.
 
     Called once when a recipe is planned (and again when it is patched for drift), so
     the values a user already accepted as unparseable are not reported as drift on
-    every replay. Leaves the fingerprint untouched when every date parses.
+    every replay. Leaves the fingerprint untouched when every date parses. ``columns``
+    limits the learning to those columns and keeps what is recorded for the others.
     """
     fp = recipe.source_fingerprint
     if not isinstance(fp, dict):
         return
     learned: dict[str, dict[str, float]] = {}
+    if columns is not None:
+        learned = {c: s for c, s in (fp.get(UNPARSED_DATES_KEY) or {}).items() if c not in columns}
     for src, op in _date_ops(recipe):
-        if src not in df.columns:
+        if src not in df.columns or (columns is not None and src not in columns):
             continue
         seen = unparsed_dates(df[src], op)
         if not seen.counts or not seen.non_null:

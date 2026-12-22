@@ -11,9 +11,8 @@ from __future__ import annotations
 import difflib
 import logging
 import warnings
-from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
@@ -21,17 +20,22 @@ from .dataio import read_frame
 from .detectors import run_detectors
 from .drift import DriftReport, detect_drift, learn_unparsed_dates
 from .errors import CleanFrameError, CleanFrameWarning, DriftError
-from .executor import execute
+from .executor import ExecutionResult, execute
+from .fingerprint import NULL_SHARE_KEY
 from .gates import QualityGate
 from .issues import Issues
+from .maintain import Acceptance, patch_recipe
 from .planner import Planner, RulesPlanner, plan_recipe
 from .profile import profile_dataframe
 from .quality import quality_score
-from .recipe import ColumnRecipe, Recipe
+from .recipe import Recipe
 from .result import CleanResult, Report, build_profile_report_object
 from .schema import Schema
 from .schema import infer_schema as _infer_schema
-from .types import Mode, Severity
+from .types import Mode
+
+if TYPE_CHECKING:
+    from .llm import TokenBudget
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +162,29 @@ def _as_frame(
     raise CleanFrameError(f"Expected a DataFrame or file path, got {type(data).__name__}.")
 
 
+def _restore_index(result: ExecutionResult, index: pd.Index) -> None:
+    """Give the cleaned and quarantined rows the labels they had in the caller's frame.
+
+    ``execute`` works on positional row ids 0..n-1 (the ids the diff reports), which
+    would drop a caller's index: after ``df.set_index("order_id")`` the ids themselves.
+    Rows are matched by position, never by label, so duplicate labels are safe.
+    """
+    if isinstance(index, pd.RangeIndex) and index.equals(pd.RangeIndex(len(index))) and index.name is None:
+        return  # the labels already are the positions
+    for name in ("dataframe", "quarantine"):
+        frame = getattr(result, name)
+        rows = frame.index
+        if name == "quarantine" and frame.empty and not len(frame.columns):
+            continue  # nothing was quarantined: a bare empty frame
+        if not pd.api.types.is_integer_dtype(rows.dtype) or (
+            len(rows) and (rows.min() < 0 or rows.max() >= len(index))
+        ):
+            continue  # a custom frame op made its own rows; their labels are its own
+        frame = frame.copy(deep=False)
+        frame.index = index.take(rows)
+        setattr(result, name, frame)
+
+
 def _resolve_schema(schema: Any) -> Schema | None:
     if schema is None or isinstance(schema, Schema):
         return schema
@@ -182,8 +209,10 @@ def _resolve_planner(
     planner: Planner | None,
     llm: Any,
     llm_exposure: str,
-    max_tokens_budget: int | None,
+    max_tokens_budget: int | TokenBudget | None,
     llm_fallback: bool = True,
+    *,
+    decide: Any = None,
 ) -> Planner:
     if planner is not None:
         if not hasattr(planner, "plan"):
@@ -196,9 +225,9 @@ def _resolve_planner(
 
     exposure = coerce_exposure(llm_exposure)  # a typo must fail even with llm=None
     if llm is None:
-        if max_tokens_budget is not None:
+        if max_tokens_budget is not None and decide is None:
             warnings.warn(
-                "CleanFrame: max_tokens_budget was ignored because no llm= was given; "
+                "CleanFrame: max_tokens_budget was ignored because no llm= or decide= was given; "
                 "planning used the deterministic rules planner, which makes no LLM calls.",
                 CleanFrameWarning,
                 stacklevel=3,
@@ -257,6 +286,18 @@ def _check_options(options: Any) -> dict[str, Any]:
     if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
         raise CleanFrameError(
             f"options['max_diff_changes'] must be a non-negative int or None, got {cap!r}."
+        )
+    seeds = options.get("category_map")
+    if seeds is not None and not (
+        isinstance(seeds, dict)
+        and all(
+            m is None or (isinstance(m, dict) and all(isinstance(v, str) for v in m.values()))
+            for m in seeds.values()
+        )
+    ):
+        raise CleanFrameError(
+            "options['category_map'] must map each column to its {spelling: category} pairs, "
+            'e.g. {"City": {"BLR": "Bangalore"}}.'
         )
     unknown = sorted(str(k) for k in options if k not in _KNOWN_OPTIONS)
     if unknown:
@@ -327,8 +368,9 @@ def clean(
     to the rules planner when an LLM call fails. Pass ``False`` to make such a
     failure raise instead of quietly producing a rules-only recipe.
 
-    The returned frame is indexed 0..n-1: replaying a recipe re-keys rows to the
-    stable positional row ids the diff and quarantine refer to.
+    A DataFrame keeps its index: every surviving and quarantined row has the label it
+    came in with. The diff refers to rows by position (``df.iloc[row_id]``). The input
+    frame is never modified.
 
     Parameters
     ----------
@@ -344,10 +386,11 @@ def clean(
     mode:
         ``"review"`` (default), ``"auto"``, or ``"strict"``.
     max_tokens_budget:
-        Cap on LLM planning tokens. Checked before the call (from a ~4 chars/token
-        estimate) and again against the usage the provider reports, so a call that
-        overshoots is rejected but may already have been billed. Ignored (with a
-        warning) when no ``llm=`` is given.
+        Cap on the tokens of every model call this run makes, for ``llm=`` or
+        ``decide=``. Checked before each call (from a ~4 chars/token estimate) and again
+        against the usage the provider reports, so a call that overshoots is rejected but
+        may already have been billed. :func:`clean_workbook` shares it between the
+        sheets. Ignored (with a warning) without ``llm=`` or ``decide=``.
     llm_exposure:
         ``"metadata"`` (default), ``"sample"`` (also sends example cell values) or
         ``"none"`` (no request at all). Validated case-insensitively on every call.
@@ -455,10 +498,10 @@ def clean(
             df, profile, issues,
             client=decision_client, schema=schema_obj, mode=mode, exposure=llm_exposure,
             decision_threshold=float(decision_threshold), max_questions=max_decisions,
-            options=options, fallback=llm_fallback,
+            options=options, fallback=llm_fallback, budget=max_tokens_budget,
         )
     the_planner = _resolve_planner(
-        planner, llm, llm_exposure, max_tokens_budget, llm_fallback=llm_fallback
+        planner, llm, llm_exposure, max_tokens_budget, llm_fallback=llm_fallback, decide=decide
     )
     recipe = plan_recipe(
         df, profile=profile, issues=issues, schema=schema_obj, mode=mode, options=options,
@@ -481,6 +524,7 @@ def clean(
 
     max_diff = options.get("max_diff_changes", DEFAULT_MAX_DIFF_CHANGES)
     exec_result = execute(recipe, df, mode=mode, max_diff_changes=max_diff)
+    _restore_index(exec_result, df.index)
 
     return CleanResult(
         dataframe=exec_result.dataframe,
@@ -575,6 +619,7 @@ def _fingerprint_whole_file(recipe: Recipe, path: Path | pd.DataFrame) -> list[s
         else:
             unseen.append(f"column {column!r} reads as {now} in the whole file but {was} in the sample")
     fp["row_count"] = int(whole["row_count"])
+    fp[NULL_SHARE_KEY] = {c: s for c, s in whole[NULL_SHARE_KEY].items() if c in recorded}
     if not unseen:
         fp["hash_sample"] = whole["hash_sample"]
     else:
@@ -699,6 +744,7 @@ def apply_recipe(
                 warnings.warn("CleanFrame: " + drift.render(), CleanFrameWarning, stacklevel=2)
 
     exec_result = execute(recipe_obj, df, mode=mode)
+    _restore_index(exec_result, df.index)
     log = list(exec_result.log)
     if drift is not None and drift.has_drift:
         log.insert(0, "drift detected: " + "; ".join(f.message for f in drift.findings))
@@ -729,6 +775,8 @@ def suggest_update(
     data: pd.DataFrame | str | Path,
     recipe: Recipe | str | Path | dict,
     *,
+    accept: str | list[str] | None = None,
+    renames: dict[str, str] | None = None,
     out: str | Path | None = None,
     source: str | None = None,
     sheet: str | int | None = None,
@@ -740,14 +788,25 @@ def suggest_update(
     """Return a recipe patched to accommodate drift in ``data``, plus the drift report.
 
     Applies safe, mechanical patches: repoint a renamed column to its new source,
-    and teach ``parse_date`` any new date formats that appeared. Structural
-    additions are reported but not auto-adopted — those are a human's call.
+    and teach ``parse_date`` any new date formats that appeared. Everything else is
+    reported and left for you to accept, so the rest of the recipe, hand edits
+    included, survives a change in the source. No model is ever called.
+
+    ``accept`` names the findings you agree to, as ``"KIND"`` or ``"KIND:COLUMN"``:
+    ``new_column`` (planned with the rules and added), ``missing_column`` (removed with
+    its validations), ``dtype_change``, ``blank_column``, ``null_rate_change``,
+    ``format_drift`` and ``unmapped_spelling``. Findings you do not accept stay in
+    ``patched.meta["unresolved_drift"]`` and keep stopping replay.
+
+    ``renames`` maps an old header to its new one (``{"Qty": "Units"}``) where the names
+    are too different to match on their own.
 
     The recipe's recorded ``read:`` binding (sheet, delimiter, encoding, selection)
     is re-applied, so a workbook or ``;``-separated file is read the same way it was
     planned instead of reporting every column as drifted.
     """
     original = _resolve_recipe(recipe)
+    accepted = Acceptance(accept)  # a typo fails before any reading
     call = _read_binding(sheet, columns, nrows, skiprows, header_row)
     effective = {**(original.read or {}), **call}
     if isinstance(data, pd.DataFrame):
@@ -785,101 +844,12 @@ def suggest_update(
                 "Restore this projected header or specify the complete replacement projection "
                 "with columns= (CLI --columns) when running suggest again."
             )
-    patched = _patch_recipe_for_drift(original, report_, df)
+    patched = patch_recipe(original, report_, df, accept=accepted, renames=renames)
     if out is not None:
         from ._util import check_output_target
 
         patched.save(check_output_target(out, data if isinstance(data, (str, Path)) else None))
     return patched, report_
-
-
-def _patch_recipe_for_drift(recipe: Recipe, report: DriftReport, df: pd.DataFrame) -> Recipe:
-    from ._util import sample_non_null
-    from .detectors.dates import _infer_formats
-    from .drift import UNPARSED_DATES_KEY
-    from .fingerprint import fingerprint_dataframe
-    from .ops import parse_dates_to_datetime
-
-    patched = deepcopy(recipe)
-    changes: list[str] = []
-
-    # Keep the output schema stable, including references in validations and frame ops.
-    replacements: dict[str, str] = {}
-    for finding in report.by_kind("renamed_column"):
-        new_col = finding.column
-        if new_col is None:
-            continue
-        old_col = finding.evidence["source"]
-        col = patched.column(old_col)
-        if col is None:
-            col = ColumnRecipe(source=old_col)
-            patched.columns.append(col)
-        output = col.output_name
-        for op in col.ops:
-            if op.name == "extract_currency" and not op.params.get("to"):
-                op.params["to"] = f"{old_col}_currency"
-        col.source = new_col
-        col.rename_to = output if output != new_col else None
-        replacements[old_col] = new_col
-        changes.append(f"repointed {old_col!r} → {new_col!r}")
-
-    # Carry the old expectations across the header change. Learning them from
-    # the new batch here would also approve unrelated drift.
-    fp = patched.source_fingerprint
-    if replacements and fp:
-        if patched.read and "columns" in patched.read:
-            patched.read["columns"] = [replacements.get(c, c) for c in patched.read["columns"]]
-        fp["column_names"] = [replacements.get(c, c) for c in fp["column_names"]]
-        for field in ("dtypes", UNPARSED_DATES_KEY):
-            if field in fp:
-                fp[field] = {replacements.get(c, c): v for c, v in fp[field].items()}
-        report = detect_drift(df, patched)
-
-    # 2) new date formats -> extend the parse_date op
-    for finding in report.by_kind("format_drift"):
-        src = finding.column
-        if src is None:
-            continue
-        column = next((c for c in patched.columns if c.source == src), None)
-        if column is None:
-            continue
-        for op in column.ops:
-            if op.name != "parse_date" or src not in df.columns:
-                continue
-            existing = list(op.params.get("formats") or [])
-            # Learn formats only from the values the recipe cannot parse *today*.
-            # Inferring from the whole column would also "learn" a competing reading
-            # of values that already parse (03/03/2026 -> %m/%d/%Y) and break them.
-            values = [str(v) for v in sample_non_null(df[src])]
-            parsed = parse_dates_to_datetime(
-                pd.Series(values, dtype="object"),
-                existing,
-                dayfirst=bool(op.params.get("dayfirst", False)),
-                yearfirst=bool(op.params.get("yearfirst", False)),
-            )
-            unmatched = [v for v, ok in zip(values, parsed.notna().tolist(), strict=True) if not ok]
-            new_formats, unparsed = _infer_formats(unmatched, op.params.get("dayfirst"))
-            added = [f for f in new_formats if f not in existing]
-            if added:
-                op.params["formats"] = existing + added
-                changes.append(f"added date format(s) {added} to {src!r}")
-            if unparsed or (unmatched and not added):
-                changes.append(
-                    f"could not infer a date format for {unparsed or len(unmatched)} value(s) "
-                    f"in {src!r} (e.g. {unmatched[0]!r}); add one by hand"
-                )
-
-    remaining = detect_drift(df, patched)
-    if remaining.has_drift:
-        patched.meta["unresolved_drift"] = [
-            {"kind": f.kind, "column": f.column}
-            for f in remaining.findings if f.severity.rank >= Severity.WARNING.rank
-        ]
-    else:
-        patched.meta.pop("unresolved_drift", None)
-        patched.source_fingerprint = {**(fp or {}), **fingerprint_dataframe(df)}
-    patched.stamp_meta(patched_for_drift=changes or "no automatic patch applied")
-    return patched
 
 
 # re-export

@@ -33,7 +33,8 @@ def detect_outliers(series: pd.Series, ctx: DetectorContext) -> Issues:
         ):
             return issues
 
-    numeric = pd.to_numeric(series, errors="coerce").dropna()
+    # Without its nulls first: pandas cannot convert an Arrow decimal column that has some.
+    numeric = pd.to_numeric(series.dropna(), errors="coerce").dropna().astype("float64")
     if len(numeric) < _MIN_VALUES:
         return issues
 

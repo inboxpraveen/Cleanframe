@@ -273,6 +273,17 @@ source_fingerprint:
 
 See [Date-format drift](#date-format-drift).
 
+`null_share` records the share of blank cells (missing or empty text) of each column that has any:
+
+```yaml
+source_fingerprint:
+  null_share: {Middle Name: 0.62, City: 0.01}
+```
+
+Replay compares against it to report a column that went blank or has more blanks. A recipe
+saved before 0.9.0 has no `null_share` and replays as it did before. Add it without re-planning with
+`cleanframe suggest FILE --recipe R --update --accept null_rate_change`.
+
 ## `read:` section (v2)
 
 Optional top-level block recording how the source slice was read, so
@@ -352,6 +363,18 @@ A column the recipe parses with `parse_number` is checked on replay: if 5% or mo
 fit the recipe's `decimal`/`thousands` convention (a European `€1.200,50` against a `.`-decimal recipe), replay stops with a
 `number_format_drift` finding (exit `3`). A smaller share is reported as INFO — a stray `12ab34` is noise, not a new format.
 Values with no digit (`N/A`, blanks) never count.
+
+## Blank and category drift
+
+With `null_share` in the fingerprint, replay also reports:
+
+| Finding | When | Severity |
+|---|---|---|
+| `blank_column` | A column has no value left. | Stops replay if it was at least half full when planned and the file has 10 or more rows; otherwise INFO |
+| `null_rate_change` | At least 3 blanks, and a share over twice the planned one and more than 5 points above it | INFO. `max_null_increase` on the [gate](Production-Guide#check-a-batch-before-publishing) makes it a limit |
+| `unmapped_spelling` | A value differs only in case, spaces or punctuation from one `normalize_values` knows | INFO |
+
+Whole numbers arriving in a decimal column are INFO instead of a stop, because the values are the same.
 
 ## Round-trip contract
 

@@ -134,6 +134,9 @@ cleanframe suggest cleanframe-demo/next_month_customers.csv \
   --update
 ```
 
+A change that needs your decision, such as a new or missing column, stays in the draft as
+unresolved until you approve it with `--accept new_column:NAME` ([all options](cli.md#suggest)).
+
 Review the changes in `customer.recipe.patched.yaml`. The bundled example resolves
 the renamed amount column and the new date format. Replay the reviewed draft:
 

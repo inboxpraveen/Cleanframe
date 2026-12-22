@@ -12,6 +12,7 @@ alike in a PR.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -250,8 +251,10 @@ def infer_schema(df: pd.DataFrame, name: str | None = None) -> Schema:
             if fmts:
                 col.date_formats = fmts
         if dtype in ("integer", "float") and cp.numeric_stats:
-            col.min = cp.numeric_stats["min"]
-            col.max = cp.numeric_stats["max"]
+            # An infinite bound is no bound (and not a comparison a recipe can hold).
+            low, high = cp.numeric_stats["min"], cp.numeric_stats["max"]
+            col.min = low if math.isfinite(low) else None
+            col.max = high if math.isfinite(high) else None
         columns.append(col)
     return Schema(columns=columns, name=name)
 

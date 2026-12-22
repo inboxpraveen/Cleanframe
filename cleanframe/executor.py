@@ -13,15 +13,23 @@ from __future__ import annotations
 import logging
 import warnings
 from dataclasses import dataclass, field
+from functools import partial
 
 import pandas as pd
 
+from . import _chunk_state
 from ._util import DEFAULT_MAX_DIFF_CHANGES
 from .diff import CellDiff, compute_diff
 from .errors import CleanFrameWarning, ExecutionError
-from .ops import apply_column_op, apply_frame_op, check_column_currency
+from .ops import (
+    ColumnOpResult,
+    _keep_text_dtype,
+    apply_column_op,
+    apply_frame_op,
+    check_column_currency,
+)
 from .recipe import Recipe
-from .types import Mode
+from .types import Mode, Op
 from .validate import ValidationResult, apply_validations
 
 logger = logging.getLogger(__name__)
@@ -43,6 +51,10 @@ class ExecutionResult:
     @property
     def has_quarantine(self) -> bool:
         return not self.quarantine.empty
+
+
+def _run_op(op: Op, series: pd.Series) -> pd.Series:
+    return apply_column_op(op, series).series
 
 
 def execute(
@@ -91,6 +103,9 @@ def execute(
     dropped_rows: list[tuple[int, str]] = []
     nulled: dict[str, int] = {}
 
+    #: Set while this frame is one chunk of a streamed file.
+    stream = _chunk_state.current()
+
     # source_of[current_column] -> original source column, or None if derived.
     source_of: dict[str, str | None] = {str(c): str(c) for c in work.columns}
 
@@ -118,11 +133,18 @@ def execute(
         # same cell fails twice. A net change in null count misses both cases.
         missing = series.isna()
         lost = None
-        for op in col_recipe.ops:
-            result = apply_column_op(op, series)
+        for at, op in enumerate(col_recipe.ops):
+            before = series
+            if stream is not None and (src, at) in stream.pins:
+                pin = stream.pins[src, at]
+                result = ColumnOpResult(_chunk_state.run_pinned(op, series, pin, partial(_run_op, op)))
+            else:
+                result = apply_column_op(op, series)
             series = result.series
             if series.name != src:
                 series = series.rename(src)  # an op may return a fresh, unnamed Series
+            if stream is not None:
+                stream.record(src, at, op.name, before, series)
             now_missing = series.isna()
             new_nulls = now_missing & ~missing
             if op.name == "to_na":
@@ -138,7 +160,7 @@ def execute(
                         f"Column {src!r} emits {name!r} more than once; rename one target."
                     )
                 emitted[name] = extra
-        work[src] = series
+        work[src] = _keep_text_dtype(series, work[src].dtype)
         if lost is not None:
             nulled[src] = int(lost.sum())
         for name, extra in emitted.items():
@@ -222,6 +244,12 @@ def execute(
         present = [rid for rid, _ in outcome.removed_rows if rid in pre_validation.index]
         if present:
             dropped_snaps.append(pre_validation.loc[present])
+    if stream is not None:
+        for col in {r.column for r in recipe.validations if r.on_fail == "null"} & set(work.columns):
+            at = _chunk_state.AFTER_VALIDATION
+            if (col, at) in stream.pins:
+                work[col] = work[col].astype(stream.pins[col, at])
+            stream.record(col, at, "null", pre_validation[col], work[col])
     dropped_rows.extend(outcome.removed_rows)
     log.extend(outcome.log)
 

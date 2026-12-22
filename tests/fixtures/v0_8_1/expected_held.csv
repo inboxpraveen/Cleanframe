@@ -1,0 +1,2 @@
+order_id,order_date,amount_inr,city,email,mobile,weight,status,qty,note,_cf_quarantine_reason
+O0007,2024-04-14,500.0,Pune,bad-address,+919876543217,250.0,closed,7.0,two spaces,email:valid_email

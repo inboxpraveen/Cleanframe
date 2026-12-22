@@ -1,0 +1,48 @@
+order_id,order_date,amount_inr,city,email,mobile,weight,status,qty,note
+O0000,2024-01-31,120000.0,Pune,user0@example.com,+919876543210,5000.0,active,0.0,
+O0001,2024-02-05,500.0,Pune,user1@example.com,+919876543211,500.0,active,1.0,two spaces
+O0002,2024-03-05,1250.5,Pune,user2@example.com,+919876543212,1500.0,,2.0,
+O0003,2024-04-14,-75.0,Delhi,user3@example.com,+919876543213,250.0,closed,3.0,two spaces
+O0004,2024-01-31,-300.0,Dehli,user4@example.com,+919876543214,5000.0,active,4.0,
+O0005,2024-02-05,0.0,Mumbai,user5@example.com,+919876543215,500.0,active,5.0,two spaces
+O0006,2024-03-05,120000.0,Delhi,user6@example.com,+919876543216,1500.0,,6.0,
+O0008,2024-01-31,1250.5,Pune,user8@example.com,+919876543218,5000.0,active,8.0,
+O0009,2024-02-05,-75.0,Pune,user9@example.com,+919876543219,500.0,active,,two spaces
+O0010,2024-03-05,-300.0,Pune,user10@example.com,+919876543220,1500.0,,10.0,
+O0011,2024-04-14,0.0,Delhi,user11@example.com,+919876543221,250.0,closed,11.0,two spaces
+O0012,2024-01-31,120000.0,Dehli,user12@example.com,+919876543222,5000.0,active,12.0,
+O0013,2024-02-05,500.0,Mumbai,user13@example.com,+919876543223,500.0,active,13.0,two spaces
+O0014,2024-03-05,1250.5,Delhi,user14@example.com,+919876543224,1500.0,,14.0,
+O0015,2024-04-14,-75.0,Pune,user15@example.com,+919876543225,250.0,closed,15.0,two spaces
+O0016,2024-01-31,-300.0,Pune,user16@example.com,+919876543226,5000.0,active,16.0,
+O0017,2024-02-05,0.0,Pune,user17@example.com,+919876543227,500.0,active,17.0,two spaces
+O0018,2024-03-05,120000.0,Pune,user18@example.com,+919876543228,1500.0,,18.0,
+O0019,2024-04-14,500.0,Delhi,user19@example.com,+919876543229,250.0,closed,19.0,two spaces
+O0020,2024-01-31,1250.5,Dehli,user20@example.com,+919876543230,5000.0,active,20.0,
+O0021,2024-02-05,-75.0,Mumbai,user21@example.com,+919876543231,500.0,active,21.0,two spaces
+O0022,2024-03-05,-300.0,Delhi,user22@example.com,+919876543232,1500.0,,22.0,
+O0023,2024-04-14,0.0,Pune,user23@example.com,+919876543233,250.0,closed,23.0,two spaces
+O0024,2024-01-31,120000.0,Pune,user24@example.com,+919876543234,5000.0,active,24.0,
+O0025,2024-02-05,500.0,Pune,user25@example.com,+919876543235,500.0,active,25.0,two spaces
+O0026,2024-03-05,1250.5,Pune,user26@example.com,+919876543236,1500.0,,26.0,
+O0027,2024-04-14,-75.0,Delhi,user27@example.com,+919876543237,250.0,closed,27.0,two spaces
+O0028,2024-01-31,-300.0,Dehli,user28@example.com,+919876543238,5000.0,active,28.0,
+O0029,2024-02-05,0.0,Mumbai,user29@example.com,+919876543239,500.0,active,29.0,two spaces
+O0030,2024-03-05,120000.0,Delhi,user30@example.com,+919876543240,1500.0,,30.0,
+O0031,2024-04-14,500.0,Pune,user31@example.com,+919876543241,250.0,closed,31.0,two spaces
+O0032,2024-01-31,1250.5,Pune,user32@example.com,+919876543242,5000.0,active,32.0,
+O0033,2024-02-05,-75.0,Pune,user33@example.com,+919876543243,500.0,active,33.0,two spaces
+O0034,2024-03-05,-300.0,Pune,user34@example.com,+919876543244,1500.0,,34.0,
+O0035,2024-04-14,0.0,Delhi,user35@example.com,+919876543245,250.0,closed,35.0,two spaces
+O0036,2024-01-31,120000.0,Dehli,user36@example.com,+919876543246,5000.0,active,36.0,
+O0037,2024-02-05,500.0,Mumbai,user37@example.com,+919876543247,500.0,active,37.0,two spaces
+O0038,2024-03-05,1250.5,Delhi,user38@example.com,+919876543248,1500.0,,38.0,
+O0039,2024-04-14,-75.0,Pune,user39@example.com,+919876543249,250.0,closed,39.0,two spaces
+O0040,2024-01-31,-300.0,Pune,user40@example.com,+919876543250,5000.0,active,40.0,
+O0041,2024-02-05,0.0,Pune,user41@example.com,+919876543251,500.0,active,41.0,two spaces
+O0042,2024-03-05,120000.0,Pune,user42@example.com,+919876543252,1500.0,,42.0,
+O0043,2024-04-14,500.0,Delhi,user43@example.com,+919876543253,250.0,closed,43.0,two spaces
+O0044,2024-01-31,1250.5,Dehli,user44@example.com,+919876543254,5000.0,active,44.0,
+O0045,2024-02-05,-75.0,Mumbai,user45@example.com,+919876543255,500.0,active,45.0,two spaces
+O0046,2024-03-05,-300.0,Delhi,user46@example.com,+919876543256,1500.0,,46.0,
+O0047,2024-04-14,0.0,Pune,user47@example.com,+919876543257,250.0,closed,47.0,two spaces

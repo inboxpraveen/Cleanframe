@@ -41,7 +41,7 @@ pytestmark = pytest.mark.skipif(
 DOCUMENTED_INPUTS = {
     "files", "recipe", "out-dir", "mode", "on-drift", "fail-on-quarantine",
     "min-rows-out", "max-quarantined", "max-quarantine-rate", "max-parse-losses",
-    "cleanframe-version", "python-version", "extra-packages",
+    "max-null-increase", "cleanframe-version", "python-version", "extra-packages",
 }
 DOCUMENTED_OUTPUTS = {
     "drift", "changed-cells", "quarantined", "failed-files", "exit-code", "results-file",
@@ -506,8 +506,62 @@ def test_action_rejects_bad_limits_before_replay(summary, tmp_path):
     _, errors = summary.read_run_config({
         "CF_FILES": "data.csv", "CF_RECIPE": str(EXAMPLES / "customer.recipe.yaml"),
         "CF_MIN_ROWS_OUT": "0.5", "CF_MAX_PARSE_LOSSES": "-2", "CF_MAX_QUARANTINE_RATE": "NaN",
+        "CF_MAX_NULL_INCREASE": "1.5",
     })
-    assert len(errors) == 3
+    assert len(errors) == 4
+
+
+def test_run_stops_a_file_with_more_blanks_than_the_limit(tmp_path):
+    import pandas as pd
+
+    import cleanframe as cf
+
+    work = tmp_path / "repo"
+    work.mkdir()
+    full = pd.DataFrame({"name": [f"n{i}" for i in range(40)], "qty": range(40)})
+    full.to_csv(work / "jan.csv", index=False)
+    cf.clean(work / "jan.csv").recipe.save(work / "r.yaml")
+    full.assign(name=full["name"].where(full.index >= 8)).to_csv(work / "feb.csv", index=False)
+    env = _env(tmp_path, CF_FILES="jan.csv feb.csv", CF_RECIPE="r.yaml", CF_ON_DRIFT="warn",
+               CF_MAX_NULL_INCREASE="0.1")
+    proc = _summary_py(["run"], work, env)
+    assert proc.returncode == 4, _stdout(proc)
+    results = json.loads(Path(_outputs(tmp_path)["results-file"]).read_text(encoding="utf-8"))
+    assert [r["exit_code"] for r in results["files"]] == [0, 4]
+    assert results["quality_gate"] == {"max-null-increase": "0.1"}
+    assert results["files"][1]["payload"]["violations"] == [
+        {"limit": "max_null_increase", "threshold": 0.1, "actual": 0.2}
+    ]
+
+
+def test_install_never_imports_from_the_repository_under_test(summary, tmp_path, monkeypatch):
+    for module in ("venv", "pip", "logging"):
+        (tmp_path / f"{module}.py").write_text("print('PLANTED')\n", encoding="utf-8")
+    commands = []
+
+    def record(_title, argv):
+        commands.append(list(argv))
+        return 0 if "venv" in argv else 1  # stop before anything is downloaded
+
+    monkeypatch.setattr(summary, "_run_grouped", record)
+    assert summary.cmd_install({}) == 1
+    assert [argv[argv.index("-m") + 1] for argv in commands] == ["venv", "pip"]
+    for argv in commands:
+        flags = argv[1 : argv.index("-m") + 2]
+        proc = subprocess.run(
+            [sys.executable, *flags, "--help"], cwd=tmp_path, capture_output=True, check=False
+        )
+        assert b"PLANTED" not in proc.stdout + proc.stderr
+        # An environment made by uv has no pip; not finding the planted one is the point.
+        assert proc.returncode == 0 or b"No module named pip" in proc.stderr
+
+
+def test_a_file_name_with_brackets_is_not_a_pattern(summary, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("report[1].csv", "report1.csv"):
+        Path(name).write_text("a\n1\n", encoding="utf-8")
+    assert [t.path for t in summary.expand_patterns(["report[1].csv"])] == ["report[1].csv"]
+    assert [t.path for t in summary.expand_patterns(["report[0-9].csv"])] == ["report1.csv"]
 
 
 def test_workbook_gate_and_drift_from_real_cli_summaries(tmp_path):

@@ -12,9 +12,36 @@ from typing import Any
 
 import pandas as pd
 
+from ._util import is_string_like
+
 #: How many leading rows feed the content hash. Fixed so the fingerprint is
 #: stable regardless of total file size.
 DEFAULT_SAMPLE_ROWS = 200
+
+
+#: Fingerprint key: the share of blank cells per column, for columns that have any.
+#: Shares only, never values. Recipes written before 0.9 do not have it.
+NULL_SHARE_KEY = "null_share"
+
+
+def blank_count(series: pd.Series) -> int:
+    """Missing cells plus empty strings (how JSON and Parquet often spell a blank)."""
+    missing = int(series.isna().sum())
+    if is_string_like(series):
+        try:
+            missing += int(series.isin([""]).sum())
+        except TypeError:  # unhashable cells (lists, dicts) are not blanks
+            pass
+    return missing
+
+
+def null_shares(blanks: dict[str, int], rows: int) -> dict[str, float]:
+    """``{column: share}`` for the columns with a blank. 1.0 means entirely blank, exactly."""
+    out: dict[str, float] = {}
+    for column, n in blanks.items():
+        if n and rows:
+            out[column] = 1.0 if n == rows else min(max(round(n / rows, 4), 0.0001), 0.9999)
+    return out
 
 
 def _is_missing(value: Any) -> bool:
@@ -84,4 +111,5 @@ def fingerprint_dataframe(df: pd.DataFrame, sample_rows: int = DEFAULT_SAMPLE_RO
         "row_count": int(len(df)),
         "sampled_rows": int(len(head)),
         "hash_sample": hasher.hexdigest()[:16],
+        NULL_SHARE_KEY: null_shares({str(c): blank_count(df[c]) for c in df.columns}, len(df)),
     }

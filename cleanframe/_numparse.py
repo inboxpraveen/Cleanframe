@@ -15,6 +15,8 @@ The parser is strict about *structure* and lenient about *decoration*:
   ``"2,5"`` is *not* 25 — grouping must be 3-digit (``1,234``) or Indian
   (``1,20,000``) — so it becomes NaN, which the executor counts and warns about,
   instead of a number that is 10x too big.
+* A scale is never dropped: ``$1.5M``, ``5 lakh`` and ``50¢`` become NaN, not ``1.5``,
+  ``5`` and ``50``.
 """
 
 from __future__ import annotations
@@ -28,10 +30,23 @@ import numpy as np
 _ZERO_WIDTH = {ord(c): None for c in "​‌‍‎‏⁠﻿"}
 _MINUS = {ord(c): "-" for c in "−‐‑‒–"}
 _EXPONENT_RE = re.compile(r"[eE][+-]?\d+$")
+#: The other common cell: "$1,234.56". Short enough to be finite, and never a sign.
+_PLAIN_MONEY_RE = re.compile(r"[$€£₹]?(?:[1-9][0-9]{0,2}(?:,[0-9]{3}){0,20}|0)(?:\.[0-9]+)?\Z")
 _PLAIN_NUMBER_RE = re.compile(r"[+-]?\d+(?:\.\d+)?$")
 _HAS_DIGIT_RE = re.compile(r"\d")
 _ALNUM_RE = re.compile(r"[^\W_]")
 _DIGITS_RE = re.compile(r"\d+$")
+#: A word right after the number that multiplies it.
+_MAGNITUDE_RE = re.compile(
+    r"\s*(?:k|mn|mio|mrd|bn|tn|lakhs?|lacs?|crores?|thousand|million|billion|trillion|M|B)"
+    r"(?![^\W\d_])",
+)
+#: ``m``/``b``/``t``/``cr`` are also metres, bytes, tonnes and "credit", so they only count
+#: as a scale next to a currency.
+_MONEY_MAGNITUDE_RE = re.compile(r"\s*(?:m|b|t|cr|mm)(?![^\W\d_])", re.IGNORECASE)
+_CURRENCY_WORD_RE = re.compile(r"(?<![^\W\d_])(?:[A-Z]{3}|[Rr][Ss])(?![^\W\d_])")
+#: ``₹500/-`` and ``€5,-``: a dash standing for "no cents", not a minus sign.
+_NO_CENTS_RE = re.compile(r"\s*[/,.]\s*-+")
 
 
 def normalise_numeric_text(text: str) -> str:
@@ -39,13 +54,18 @@ def normalise_numeric_text(text: str) -> str:
     characters, map every dash-like minus to ``-``."""
     if text.isascii():
         return text.strip()  # every character NFKC / the zero-width / minus maps touch is non-ASCII
+    if any(ch.isdigit() and not ch.isdecimal() for ch in text):
+        return ""  # a footnote mark or exponent ("500¹", "10²"): NFKC would make it a digit
     return unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH).translate(_MINUS).strip()
 
 
 @lru_cache(maxsize=64)
 def _core_pattern(decimal: str, thousands: str) -> re.Pattern:
     cls = re.escape(decimal) + (re.escape(thousands) if thousands else "")
-    return re.compile(rf"(?:\d[\d{cls}]*|{re.escape(decimal)}\d+)(?:[eE][+-]?\d+)?")
+    # A decimal point glued to a letter ends an abbreviation: "Rs.500" is not 0.5.
+    return re.compile(
+        rf"(?:\d[\d{cls}]*|(?<![^\W\d_]){re.escape(decimal)}\d+)(?:[eE][+-]?\d+)?"
+    )
 
 
 def _grouping_ok(int_part: str, sep: str) -> bool:
@@ -81,6 +101,8 @@ def parse_number_text(value, decimal=".", thousands=",", symbols=()):
         if result != result or result in (_INF, -_INF):
             return np.nan
         return 0.0 if result == 0 else result
+    if decimal == "." and thousands == "," and not symbols and _PLAIN_MONEY_RE.match(s):
+        return float(s.lstrip("$€£₹").replace(",", ""))
     for sym in symbols:
         s = s.replace(sym, "")
     s = normalise_numeric_text(s)
@@ -103,6 +125,11 @@ def parse_number_text(value, decimal=".", thousands=",", symbols=()):
     # superscripts and circled digits that \d does not.
     if _HAS_DIGIT_RE.search(around) if around.isascii() else any(ch.isdigit() for ch in around):
         return np.nan  # "12ab34", "10-12": not a single number
+    if suffix and _is_scaled(prefix, suffix):
+        return np.nan  # "$1.5M", "50¢": reading 1.5 or 50 would be off by the scale
+    no_cents = _NO_CENTS_RE.match((decimal if core[-1] == decimal else "") + suffix)
+    if no_cents:
+        suffix = ""
     mantissa, exponent = core, ""
     em = _EXPONENT_RE.search(core)
     if em:
@@ -135,6 +162,19 @@ def parse_number_text(value, decimal=".", thousands=",", symbols=()):
 _INF = float("inf")
 
 
+def _is_scaled(prefix, suffix):
+    """Does the text after the number multiply it (``M``, ``lakh``) or divide it (``¢``)?"""
+    if suffix.lstrip()[:1] == "¢":
+        return True
+    if _MAGNITUDE_RE.match(suffix) or _MAGNITUDE_RE.match(suffix.lower()):
+        return True
+    return bool(_MONEY_MAGNITUDE_RE.match(suffix)) and _names_currency(prefix + suffix)
+
+
+def _names_currency(text):
+    return any(unicodedata.category(ch) == "Sc" for ch in text) or bool(_CURRENCY_WORD_RE.search(text))
+
+
 def _decoration_only(text):
     return _ALNUM_RE.search(text) is None
 
@@ -158,7 +198,7 @@ def _is_negative(prefix, suffix):
     return _decoration_only(suf) and "-" in suf
 
 
-_INT_TEXT_RE = re.compile(r"[+-]?\d+$")
+_INT_TEXT_RE = re.compile(r"([+-]?\d+)(?:\.0*)?$")
 _INT64_MAX = 2**63 - 1
 
 
@@ -174,14 +214,19 @@ def parse_int_text(value):
         return None
     if isinstance(value, bool):
         return int(value)
-    if isinstance(value, int):
-        result = value
+    if isinstance(value, (int, np.integer)):
+        result = int(value)
+    elif hasattr(value, "to_integral_value"):  # Decimal: exact at any size
+        if not value.is_finite():
+            return None
+        result = int(value.to_integral_value(rounding="ROUND_HALF_EVEN"))
     else:
         text = value.strip() if isinstance(value, str) else None
         if text is not None and "_" in text:
             return None  # Python would read "1_0" as 10; a cell is not a Python literal
-        if text is not None and _INT_TEXT_RE.match(text):
-            result = int(text)
+        whole = _INT_TEXT_RE.match(text) if text is not None else None
+        if whole:
+            result = int(whole.group(1))
         else:
             try:
                 number = float(value if text is None else text)

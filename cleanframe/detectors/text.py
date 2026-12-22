@@ -14,9 +14,8 @@ import unicodedata
 
 import pandas as pd
 
-from .._util import is_string_like, sample_non_null
+from .._util import is_string_like, sample_non_null, token_set
 from ..issues import Issues, _cap_examples
-from ..profile import _name_hint
 from ..types import Op, Severity
 from .base import DetectorContext, detector
 
@@ -137,7 +136,7 @@ def detect_text_case(series: pd.Series, ctx: DetectorContext) -> Issues:
     cp = ctx.column_profile
     if cp is None or cp.count == 0 or cp.semantic_type != "text":
         return issues
-    if not _name_hint(ctx.column or "", "date") and not _looks_like_name_column(ctx.column, series):
+    if not _looks_like_name_column(ctx.column, series):
         return issues
 
     strings = [v.strip() for v in sample_non_null(series) if isinstance(v, str)]
@@ -159,9 +158,16 @@ def detect_text_case(series: pd.Series, ctx: DetectorContext) -> Issues:
     return issues
 
 
+_LOGIN_WORDS = frozenset({"user", "login", "file", "host", "domain", "screen", "nick", "path", "table"})
+_LOGIN_SUFFIXES = ("username", "filename", "hostname", "nickname", "codename", "pathname", "tablename")
+
+
 def _looks_like_name_column(column: str | None, series: pd.Series) -> bool:
     if column is None:
         return False
+    words = token_set(column)
+    if words & _LOGIN_WORDS or any(w.endswith(_LOGIN_SUFFIXES) for w in words):
+        return False  # "username" holds identifiers, where case can matter
     hinted = any(h in str(column).lower() for h in ("name", "city", "state", "country", "title"))
     if not hinted:
         return False

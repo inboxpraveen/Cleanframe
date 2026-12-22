@@ -139,17 +139,16 @@ class CleanResult:
     def save_all(self, prefix: str | Path) -> dict[str, Path]:
         """Save recipe, code, cleaned data, and report next to ``prefix``."""
         prefix = Path(prefix)
+        held: dict[str, Path] = {}
+        if self.has_quarantine:  # first: an output never appears without its quarantine
+            held["quarantine"] = write_frame(self.quarantine, prefix.with_suffix(".quarantine.csv"))
         paths = {
             "recipe": self.recipe.save(prefix.with_suffix(".recipe.yaml")),
             "code": self.code.save(prefix.with_suffix(".py")),
             "clean": _save_csv(self.dataframe, prefix.with_suffix(".clean.csv")),
             "report": self.report().save(prefix.with_suffix(".report.html")),
         }
-        if self.has_quarantine:
-            paths["quarantine"] = write_frame(
-                self.quarantine, prefix.with_suffix(".quarantine.csv")
-            )
-        return paths
+        return {**paths, **held}
 
 
 def _save_csv(df: pd.DataFrame, path: Path) -> Path:

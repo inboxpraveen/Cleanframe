@@ -18,9 +18,11 @@ alphabetically), so results never depend on row order.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 import pandas as pd
 
+from .._textparse import normalize_unicode_text
 from .._util import is_string_like, normalize_key, sample_non_null, similarity
 from ..issues import Issues
 from ..types import Op, Severity
@@ -42,14 +44,21 @@ def _clean(value: str) -> str:
 
     Categories run *after* whitespace ops in a recipe, so clustering on the cleaned
     form keeps the ``normalize_values`` map keys matching the data at that point and
-    prevents a whitespace-messy spelling from ever being chosen as canonical.
+    prevents a whitespace-messy spelling from ever being chosen as canonical. The same
+    goes for invisible characters and decomposed accents.
     """
+    if not value.isascii():
+        value = normalize_unicode_text(value)
     return _WS.sub(" ", value).strip()
 
 
-_SIGNIFICANT = frozenset("-+.,()%$€£¥₹")
-#: A percent sign or currency symbol changes what a value *is*, wherever it sits: "10 %" is not "10".
-_ALWAYS_SIGNIFICANT = frozenset("%$€£¥₹")
+_SIGNIFICANT = frozenset("-+.,()%$€£¥₹/:'\"*")
+#: A percent sign, currency symbol or comparison changes what a value *is*, wherever it
+#: sits: "10 %" is not "10", "> 30 days" is not "< 30 days".
+_ALWAYS_SIGNIFICANT = frozenset("%$€£¥₹<>=~")
+_DASHES = {ord(c): "-" for c in "−‐‑‒–—"}
+#: Decoration on a name, unlike every other symbol (``🔴 High`` is not ``🟢 High``).
+_COSMETIC_SYMBOLS = frozenset("®™©")
 #: Marks that change meaning next to letters too: blood groups ``A+``/``A-``, grades
 #: ``B+``/``B``, languages ``C``/``C++``/``C#``. A hyphen *between* letters
 #: (``New-York``) stays cosmetic; a leading or trailing one is kept by the loop below.
@@ -63,22 +72,32 @@ def _skeleton(value: str) -> str:
     a trailing ``-``; and every ``+``/``#``. ``-1,200`` / ``1,200`` / ``12.00`` /
     ``A-1`` / ``A1`` / ``A+`` / ``A-`` / ``C#`` all have different skeletons, so they
     are never one category — whereas ``St. Louis`` and ``St Louis`` (punctuation
-    between letters) share one.
+    between letters) share one. Comparisons, fractions, ratios, footnote stars and any
+    non-ASCII symbol count as well.
     """
     out = []
     value = value.strip()
+    if not value.isascii():
+        value = value.translate(_DASHES)
     last = len(value) - 1
     for i, c in enumerate(value):
-        if c.isdigit() or c in _ALWAYS_SIGNIFICANT or c in _MARK_SIGNIFICANT:
+        if c.isdigit() or c in _ALWAYS_SIGNIFICANT or c in _MARK_SIGNIFICANT or _is_symbol(c):
             out.append(c)
         elif c in _SIGNIFICANT and (
             (i > 0 and value[i - 1].isdigit())
             or (i < last and value[i + 1].isdigit())
             or (i == 0 and c in "-+")
-            or (i == last and c == "-")
+            or (i == last and c in "-*")
+            or (i == 0 and c == "*")
         ):
             out.append(c)
     return "".join(out)
+
+
+def _is_symbol(c: str) -> bool:
+    if c.isascii():
+        return False
+    return c.isnumeric() or (unicodedata.category(c)[0] == "S" and c not in _COSMETIC_SYMBOLS)
 
 
 def _casing_rank(s: str) -> int:
@@ -119,7 +138,23 @@ def _negated(x: str, y: str) -> bool:
     return longer[: -len(shorter)] in _NEGATION_PREFIXES
 
 
-_WORD_RE = re.compile(r"[0-9A-Za-z]+")
+_WORD_RE = re.compile(r"[^\W_]+")
+_ROMAN_RE = re.compile(r"[ivx]+$")
+
+
+def _is_label_pair(a: str, b: str) -> bool:
+    """True when the values differ in a short label, not in how a word is spelled.
+
+    ``Hepatitis A`` / ``Hepatitis B``, ``Stage II`` / ``Stage III`` and ``Section`` /
+    ``Section A`` are one edit apart, as a typo is, and are different things.
+    """
+    wa = [w.casefold() for w in _WORD_RE.findall(a)]
+    wb = [w.casefold() for w in _WORD_RE.findall(b)]
+    if len(wa) == len(wb):
+        differing = {w for p, q in zip(wa, wb, strict=True) if p != q for w in (p, q)}
+        romans = bool(differing) and all(_ROMAN_RE.match(w) for w in differing)
+        return len(wa) > 1 and (romans or any(len(w) <= 2 for w in differing))
+    return any(len(w) <= 2 for w in set(wa) ^ set(wb))
 
 
 def _is_negation_pair(a: str, b: str) -> bool:
@@ -159,6 +194,17 @@ def _edit_distance(a: str, b: str, limit: int) -> int:
             return limit + 1
         prev2, prev = prev, cur
     return prev[-1]
+
+
+_ACCENTS = {c: None for c in range(0x300, 0x370)}
+
+
+def _drops_accents(a: str, b: str) -> bool:
+    """True when ``a`` is ``b`` typed without its Latin accents (``Bogota`` for ``Bogotá``)."""
+    if not a.isascii() or b.isascii():
+        return False  # "Böhl" and "Bühl" are two names; nobody adds an accent by accident
+    plain = unicodedata.normalize("NFD", b).translate(_ACCENTS)
+    return plain.isascii() and normalize_key(a) == normalize_key(plain)
 
 
 def _is_typo_distance(a: str, b: str) -> bool:
@@ -239,16 +285,20 @@ def _cluster_groups(
             # spelling AND rare relative to it — otherwise two distinct, comparably
             # frequent categories would be silently merged (semantic inversion).
             rep_count = sum(groups[rep].values())
-            if _is_negation_pair(canon, canon_of_group[rep]):
+            if _is_negation_pair(canon, canon_of_group[rep]) or _is_label_pair(
+                canon, canon_of_group[rep]
+            ):
                 continue
             if _skeleton(canon) != _skeleton(canon_of_group[rep]):
                 continue
             if forbidden and (canon, canon_of_group[rep]) in forbidden:
                 continue
-            if (
-                similarity(canon, canon_of_group[rep]) >= _FUZZY_THRESHOLD
-                and key_count <= rep_count * _FUZZY_MERGE_MAX_RATIO
-                and _is_typo_distance(canon, canon_of_group[rep])
+            if key_count <= rep_count * _FUZZY_MERGE_MAX_RATIO and (
+                _drops_accents(canon, canon_of_group[rep])
+                or (
+                    similarity(canon, canon_of_group[rep]) >= _FUZZY_THRESHOLD
+                    and _is_typo_distance(canon, canon_of_group[rep])
+                )
             ):
                 match = rep
                 break

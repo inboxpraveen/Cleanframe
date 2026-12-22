@@ -21,11 +21,15 @@ terminal (notably Windows consoles).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import json
 import os
 import sys
 import warnings
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 from ._version import __version__
 from .errors import CleanFrameError, CleanFrameWarning, DriftError, OutputError, ValidationFailure
@@ -106,6 +110,74 @@ class _CliParser(argparse.ArgumentParser):
                 )
             )
         super().error(message)
+
+
+class _PipeGuard:
+    """stdout or stderr, dropping what is written once the reader has gone.
+
+    ``cleanframe apply ... | head`` closes the pipe early. That must not stop the run
+    half way, nor replace the exit code a pipeline depends on.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._closed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def _attempt(self, action: Callable[..., Any], *args: Any) -> None:
+        if self._closed:
+            return
+        try:
+            action(*args)
+        except BrokenPipeError:
+            self._closed = True
+        except OSError as exc:
+            # Windows reports a closed pipe as an invalid argument.
+            if os.name != "nt" or exc.errno != errno.EINVAL:
+                raise
+            self._closed = True
+
+    def write(self, text: str) -> int:
+        self._attempt(self._stream.write, text)
+        return len(text)
+
+    def flush(self) -> None:
+        self._attempt(self._stream.flush)
+
+    def release(self) -> Any:
+        """The stream itself, safe for the interpreter to flush when it exits."""
+        self.flush()
+        if self._closed:
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                sink = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(sink, self._stream.fileno())
+                finally:
+                    os.close(sink)
+        return self._stream
+
+
+@contextlib.contextmanager
+def _guarded_pipes() -> Iterator[Callable[[], None]]:
+    """Guard stdout and stderr for one run; yields a function that ends it early."""
+    guards = {
+        name: _PipeGuard(getattr(sys, name)) for name in ("stdout", "stderr")
+        if getattr(sys, name) is not None
+    }
+
+    def release() -> None:
+        for name, guard in guards.items():
+            if getattr(sys, name) is guard:
+                setattr(sys, name, guard.release())
+
+    for name, guard in guards.items():
+        setattr(sys, name, guard)
+    try:
+        yield release
+    finally:
+        release()
 
 
 def _emit(text: str, *, stream=None) -> None:
@@ -275,6 +347,7 @@ def _print_log(args: argparse.Namespace, log: list[str]) -> None:
 def _reserve_outputs(args: argparse.Namespace, *attrs: str) -> None:
     """Validate output paths up front so a bad one fails before any work is done."""
     from ._util import check_output_target
+    from .dataio import check_write_format
 
     claimed = {}
     for name in ("recipe", "schema"):
@@ -283,6 +356,8 @@ def _reserve_outputs(args: argparse.Namespace, *attrs: str) -> None:
     for attr in attrs:
         target = getattr(args, attr, None)
         if target:
+            if attr in ("out", "quarantine"):
+                check_write_format(target)
             path = check_output_target(
                 target, args.file, overwrite=getattr(args, "overwrite", False)
             ).resolve()
@@ -469,7 +544,7 @@ def _out_dir_targets(args: argparse.Namespace, *, workbook: bool) -> None:
 
 
 def _cmd_clean_workbook(args: argparse.Namespace) -> int:
-    from .workbook import clean_workbook
+    from .workbook import check_workbook_output, clean_workbook
 
     _reject_unsupported(
         "workbook mode (every sheet is cleaned into one recipe)",
@@ -480,6 +555,8 @@ def _cmd_clean_workbook(args: argparse.Namespace) -> int:
             "encoding": "--encoding", "header_row": "--header-row",
         },
     )
+    if args.out:
+        check_workbook_output(args.out)
     _reserve_outputs(args, "recipe", "out")
     selection = _selection_kwargs(args)
     result = clean_workbook(
@@ -554,6 +631,11 @@ def _cmd_clean(args: argparse.Namespace) -> int:
     outputs = {"recipe": str(recipe_out)}
     _note(outputs=outputs, diff=result.diff.summary(), **result.replay_counts())
 
+    if result.has_quarantine and args.quarantine:
+        # First, so a new output never stands without the rows held back from it.
+        write_frame(result.quarantine, args.quarantine, source=args.file, overwrite=args.overwrite)
+        outputs["quarantine"] = args.quarantine
+        _emit(f"✓ Quarantine → {args.quarantine}  ({len(result.quarantine)} rows)")
     if args.out:
         write_frame(result.dataframe, args.out, source=args.file, overwrite=args.overwrite)
         outputs["data"] = args.out
@@ -566,10 +648,6 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         result.report(args.report)
         outputs["report"] = args.report
         _emit(f"✓ Report   → {args.report}")
-    if result.has_quarantine and args.quarantine:
-        write_frame(result.quarantine, args.quarantine, source=args.file, overwrite=args.overwrite)
-        outputs["quarantine"] = args.quarantine
-        _emit(f"✓ Quarantine → {args.quarantine}  ({len(result.quarantine)} rows)")
     if result.decisions is not None:
         _print_decisions(result.decisions)
 
@@ -657,7 +735,7 @@ def _drift_stop(args: argparse.Namespace, exc: DriftError, action: str) -> int:
 
 
 def _cmd_apply_workbook(args: argparse.Namespace, recipe) -> int:
-    from .workbook import apply_workbook
+    from .workbook import apply_workbook, check_workbook_output
 
     _reject_unsupported(
         "workbook mode (the recipe's per-sheet read: sections govern selection)",
@@ -669,6 +747,8 @@ def _cmd_apply_workbook(args: argparse.Namespace, recipe) -> int:
             "header_row": "--header-row", "chunksize": "--chunksize",
         },
     )
+    if not args.dry_run:
+        check_workbook_output(args.out)
     on_drift = "ignore" if args.force else "error"
     result = apply_workbook(
         args.file, recipe, mode=args.mode,
@@ -750,7 +830,10 @@ def _cmd_apply(args: argparse.Namespace) -> int:
         _emit("Dry run. No files will be written.")
     limits = {
         key: getattr(args, key)
-        for key in ("min_rows_out", "max_quarantined", "max_quarantine_rate", "max_parse_losses")
+        for key in (
+            "min_rows_out", "max_quarantined", "max_quarantine_rate", "max_parse_losses",
+            "max_null_increase",
+        )
         if getattr(args, key) is not None
     }
     args.gate = QualityGate(**limits) if limits else None
@@ -795,6 +878,10 @@ def _cmd_apply(args: argparse.Namespace) -> int:
             f"{result.diff.changed_cells} cell(s) changed, {len(result.quarantine)} quarantined."
         )
         return EXIT_OK
+    if result.has_quarantine and args.quarantine:
+        write_frame(result.quarantine, args.quarantine, source=args.file, overwrite=args.overwrite)
+        outputs["quarantine"] = args.quarantine
+        _emit(f"✓ Quarantine → {args.quarantine}  ({len(result.quarantine)} rows)")
     write_frame(result.dataframe, args.out, source=args.file, overwrite=args.overwrite)
     outputs["data"] = args.out
     _emit(f"✓ Cleaned → {args.out}  ({len(result.dataframe)} rows)")
@@ -802,18 +889,11 @@ def _cmd_apply(args: argparse.Namespace) -> int:
         result.report(args.report)
         outputs["report"] = args.report
         _emit(f"✓ Report  → {args.report}")
-    if result.has_quarantine:
-        if args.quarantine:
-            write_frame(
-                result.quarantine, args.quarantine, source=args.file, overwrite=args.overwrite
-            )
-            outputs["quarantine"] = args.quarantine
-            _emit(f"✓ Quarantine → {args.quarantine}  ({len(result.quarantine)} rows)")
-        else:
-            _emit(
-                f"⚠ {len(result.quarantine)} row(s) quarantined by validation "
-                "(pass --quarantine FILE to save them)."
-            )
+    if result.has_quarantine and not args.quarantine:
+        _emit(
+            f"⚠ {len(result.quarantine)} row(s) quarantined by validation "
+            "(pass --quarantine FILE to save them)."
+        )
     _emit("")
     result.diff.show(stream=sys.stderr if _JSON_MODE else None)
     _print_log(args, result.log)
@@ -823,10 +903,23 @@ def _cmd_apply(args: argparse.Namespace) -> int:
 def _cmd_suggest(args: argparse.Namespace) -> int:
     from . import suggest_update
 
-    patched, drift = suggest_update(args.file, args.recipe, **_selection_kwargs(args))
+    renames = {}
+    for pair in args.rename or ():
+        old, sep, new = pair.partition("=")
+        if not (old and sep and new):
+            raise CleanFrameError(f"--rename expects OLD=NEW, got {pair!r}.")
+        if old in renames:
+            raise CleanFrameError(f"--rename names {old!r} twice.")
+        renames[old] = new
+    if (args.accept or renames) and not args.update:
+        raise CleanFrameError("--accept and --rename change the recipe, so they need --update.")
+    patched, drift = suggest_update(
+        args.file, args.recipe, accept=args.accept, renames=renames, **_selection_kwargs(args)
+    )
     _note(drift=_drift_json(drift))
     _emit(drift.render())
-    if not drift.has_drift:
+    edited = isinstance(patched.meta.get("patched_for_drift"), list) and bool(args.accept)
+    if not drift.has_drift and not edited:
         if args.update:
             _emit("\nNothing to patch — the recipe already matches this file.")
         return EXIT_OK
@@ -859,7 +952,7 @@ def _cmd_suggest(args: argparse.Namespace) -> int:
         _note(status="drift", unresolved_drift=unresolved)
         for finding in unresolved:
             _emit(f"  • Still unresolved: {finding['kind']} on {finding['column']!r}")
-        _emit("Review the remaining changes or re-plan before replay.")
+        _emit("Review the remaining changes: --accept KIND[:COLUMN] adopts one, --rename OLD=NEW maps a header.")
         return EXIT_DRIFT
     return EXIT_OK
 
@@ -1055,6 +1148,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-quarantine-rate", type=_probability, help="maximum fraction of input rows quarantined (0 to 1)")
     p.add_argument("--max-parse-losses", type=_nonneg_int, help="maximum source cells lost to parse errors")
     p.add_argument(
+        "--max-null-increase", type=_probability,
+        help="maximum rise in any column's share of blanks since planning, from 0 to 1",
+    )
+    p.add_argument(
         "--force",
         action="store_true",
         help="apply even when schema drift is detected (default: stop)",
@@ -1082,6 +1179,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file")
     p.add_argument("--recipe", required=True, help="recipe YAML to check")
     p.add_argument("--update", action="store_true", help="write a patched recipe")
+    p.add_argument(
+        "--accept", action="append", metavar="KIND[:COLUMN]",
+        help="with --update, adopt a reported change: new_column, missing_column, dtype_change, "
+        "blank_column, null_rate_change, format_drift or unmapped_spelling (repeatable)",
+    )
+    p.add_argument(
+        "--rename", action="append", metavar="OLD=NEW",
+        help="with --update, map a renamed header the names alone do not reveal (repeatable)",
+    )
     p.add_argument(
         "--out", "-o",
         help="where to write the patched recipe (default: <recipe>.patched.yaml)",
@@ -1133,6 +1239,9 @@ def _fail(exc: BaseException, code: int, text: str | None = None) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> int:
+    from .plugins import set_discovery
+
+    discovery = set_discovery(not getattr(args, "no_plugins", False))
     try:
         _load_cli_plugins(args)
         return args.func(args)
@@ -1162,7 +1271,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:  # pragma: no cover
         _emit("Interrupted.", stream=sys.stderr)
         return EXIT_INTERRUPT
-    except BrokenPipeError:  # pragma: no cover - piped into head/less
+    except BrokenPipeError:  # pragma: no cover - `mcp`, whose client has gone
         return EXIT_OK
     except Exception as exc:  # noqa: BLE001 - the CLI must not hand users a traceback
         if _debug_enabled(args):
@@ -1174,9 +1283,16 @@ def _dispatch(args: argparse.Namespace) -> int:
             f"  This is a bug. Re-run with --debug for a traceback, then report it at "
             f"{_ISSUE_URL}",
         )
+    finally:
+        set_discovery(discovery)
 
 
 def main(argv: list[str] | None = None) -> int:
+    with _guarded_pipes() as release:
+        return _main(argv, release)
+
+
+def _main(argv: list[str] | None, release: Callable[[], None]) -> int:
     global _JSON_MODE, _ARGV
     _ARGV = list(argv) if argv is not None else None
     _reconfigure_stdout()
@@ -1185,6 +1301,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if getattr(args, "dry_run", False) and (args.out or args.report or args.quarantine or args.overwrite):
         parser.error("--dry-run cannot be combined with --out, --report, --quarantine or --overwrite")
+    if args.command == "mcp":
+        release()  # the server must see its client go
     _RUN.clear()
     _JSON_MODE = bool(getattr(args, "json", False))
     if getattr(args, "verbose", False):

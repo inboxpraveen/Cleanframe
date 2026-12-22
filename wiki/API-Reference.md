@@ -22,7 +22,7 @@ Profile, plan, and clean.
 | `mode` | `"review"` \| `"auto"` \| `"strict"` | `"review"` | |
 | `options` | `dict` \| `None` | `None` | Detector knobs + `max_diff_changes` |
 | `planner` | Planner \| `None` | `None` | Custom planner object with a `.plan()` method |
-| `max_tokens_budget` | int \| None | `None` | Hard LLM token cap |
+| `max_tokens_budget` | int \| None | `None` | Token cap for all model calls of the run (`llm=` and `decide=`, every sheet of a workbook) |
 | `llm_exposure` | `"metadata"` \| `"sample"` \| `"none"` | `"metadata"` | What the model may see |
 | `llm_fallback` | `bool` | `True` | `False` raises instead of degrading to the rules planner when an LLM or decision call fails |
 | `decide` | `None` \| spec \| client | `None` | Decision backend for judgment calls: `"typesafe/jev-latest"`, `"openrouter/typesafe/jev-1.14"`, `"openrouter/liquid/d1-ultra"`, `"systemone/<model>"`, `"rules"`, an LLM spec, or an object with `.decide()`. Not combinable with `llm=`. See [Decision models](Decision-Models) |
@@ -59,7 +59,18 @@ result.decisions     # DecisionLog when decide= was used: .summary(), .records
 
 `result.quality` is scored from the detectors alone, so it never depends on a decision backend.
 
-`result.dataframe` retains the original row positions used by the diff and quarantine. Dropped rows can leave gaps.
+### What comes back
+
+`result.dataframe` is your frame with the recipe applied:
+
+- **Index:** a DataFrame you pass in keeps its own labels (names, dates, a MultiIndex, duplicates) on
+  `result.dataframe` and `result.quarantine`. Rows that were dropped leave gaps, so the result can still be joined
+  to its source. A file, or a frame with the default index, has row positions `0..n-1`.
+- **Row references:** `diff.row_id` and `diff.dropped_rows` are always positions in the input. Use `df.iloc[row_id]`.
+- **Dtypes:** untouched columns keep theirs. Cleaned text in a `string` or Arrow text column stays that dtype.
+  Parsed numbers become `float64`.
+- **Your input** is never modified.
+- **Files hold no index.** `write_frame` warns when a named index would be lost; call `.reset_index()` first to keep it.
 
 Useful `options` keys:
 
@@ -116,15 +127,37 @@ parse losses by source column. Both `clean` and `apply_recipe` expose
 `result.parse_losses` and `result.diff.change_counts`. These counts remain
 available when no cell samples are stored.
 
-The returned frame keeps the surviving rows' positions: rows removed by `dedup` or quarantined by validation leave gaps (e.g. `[0, 1, 3, 4]`), so `result.dataframe.index` is not `0..n-1` after a drop. Call `.reset_index(drop=True)` if you need that. `diff.row_id` and `diff.dropped_rows` refer to these original positions.
+The returned frame has the input's index minus the rows removed by `dedup` or quarantined by validation, as described in [What comes back](#what-comes-back). Call `.reset_index(drop=True)` for a fresh `0..n-1`.
 
 Drift also covers **number formats**: if a column the recipe parses with `parse_number` receives values that no longer fit its `decimal`/`thousands` convention (a European `€1.200,50` against a `.`-decimal recipe), replay stops with a `number_format_drift` finding instead of producing a wrong number.
 
 ---
 
-## `cf.suggest_update(data, recipe, *, out=None, **kwargs) → (Recipe, DriftReport)`
+## `cf.suggest_update(data, recipe, *, accept=None, renames=None, out=None, **kwargs) → (Recipe, DriftReport)`
 
-Mechanical drift patches (repoint renamed columns, extend date formats). Date formats are learned **only from the values the recipe cannot parse today**, so a value that already parses is never re-read differently; if no known format fits the new values the patch says so instead of guessing. Number-format drift is reported but not auto-patched. Set the op's `decimal`/`thousands` yourself. Also takes `source`, `sheet`, `columns`, `nrows`, `skiprows`, `header_row`; the recipe's recorded `read:` binding is re-applied so a workbook or `;`-separated file is read the way it was planned. `out=` writes the patched recipe.
+```python
+fixed, report = cf.suggest_update(
+    "march.csv", "orders.recipe.yaml",
+    accept=["new_column:Discount", "dtype_change:Qty"],   # or a kind on its own: "new_column"
+    renames={"Qty": "Units"},                             # headers whose names do not match
+    out="orders.recipe.yaml",
+)
+```
+
+| `accept=` kind | What the patch does |
+|---|---|
+| `new_column` | Plans the new columns with the local rules and adds them. Other columns are not re-planned |
+| `missing_column` | Removes the column, its checks and its place in `read.columns`. Refused for a dedup key or a required column |
+| `dtype_change` | Expects the new type as well as the old one |
+| `blank_column` | Allows the column to be entirely blank |
+| `null_rate_change` | Records the new share of blanks |
+| `format_drift` | Records dates the recipe cannot parse (`TBD`, `31/02/2024`) as known. They stay unparsed |
+| `unmapped_spelling` | Adds the new spellings to `normalize_values` |
+
+Nothing outside `accept` is approved: the rest stays in `patched.meta["unresolved_drift"]` and keeps stopping replay.
+The recipe you pass in is not changed, and no model is called.
+
+Without `accept`, only mechanical drift patches are made (repoint renamed columns, extend date formats). Date formats are learned **only from the values the recipe cannot parse today**, so a value that already parses is never re-read differently; if no known format fits the new values the patch says so instead of guessing. Number-format drift is reported but not auto-patched. Set the op's `decimal`/`thousands` yourself. Also takes `source`, `sheet`, `columns`, `nrows`, `skiprows`, `header_row`; the recipe's recorded `read:` binding is re-applied so a workbook or `;`-separated file is read the way it was planned. `out=` writes the patched recipe.
 
 A rename needs one missing source and one unambiguous replacement. The draft
 keeps the original output name and validation rules. Check
@@ -251,8 +284,13 @@ Formats follow the file name. Reading accepts `.csv`/`.tsv`/`.txt`/`.dat`,
 CSV and JSON may be compressed: `orders.csv.gz`, `.bz2`, `.xz`, `.zst` (needs
 `zstandard` before Python 3.14) or `.zip` (one data file; macOS `__MACOSX` entries are
 ignored, and `export.zip` takes its format from the file inside). Writing accepts the
-same formats except legacy `.xls`. Compressed output is reproducible byte for byte
-(gzip headers carry no timestamp), and JSON output writes datetimes as ISO 8601 text.
+same formats except `.xls` and `.xlsm`. Compressed output is reproducible byte for byte
+(gzip headers carry no timestamp), and JSON output writes datetimes as ISO 8601 text and
+at most 15 decimals. CSV, Parquet and Feather keep every digit.
+
+A whole number above 2^53 in a column with blanks reads as `Int64`, because a float would
+change its last digits. Smaller numbers beside blanks read as `float64`, as pandas does.
+`parse_number` always returns `float64`: keep long IDs as text or `Int64` instead of parsing them.
 
 ```python
 cf.read_frame("data.parquet")

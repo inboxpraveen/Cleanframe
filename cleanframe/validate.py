@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from ._util import map_pure, safe_compile_regex
+from ._util import blankable, map_pure, safe_compile_regex
 from .checks import (
     _CMP_RE,
     VALIDATOR_REGISTRY,
@@ -92,7 +92,10 @@ def _membership_mask(series: pd.Series, values: list[Any]) -> pd.Series:
             as_str.update(_BOOL_SPELLINGS[value])
         else:
             as_str.add(str(value))
-    return series.isna() | series.isin(values) | series.astype(str).isin(as_str)
+    blank = series.isna()
+    if blank.all():
+        return blank  # Arrow refuses to look for text in a column that has none
+    return blank | series.isin(values) | series.astype(str).isin(as_str)
 
 
 def _regex_mask(series: pd.Series, pattern: str) -> pd.Series:
@@ -259,6 +262,8 @@ def apply_validations(
         quarantine_df[_reason_column(work)] = ["; ".join(reasons[i]) for i in ordered]
 
     for col, ids in null_actions:
+        if ids:
+            work[col] = blankable(work[col])
         work.loc[ids, col] = np.nan
 
     removed = quarantine_ids | drop_ids

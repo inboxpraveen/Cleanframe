@@ -18,10 +18,12 @@ function, so only the cleaned output is reproduced.
 
 from __future__ import annotations
 
+import ast
 import keyword
 import re
 from collections.abc import Callable
 
+from .checks import _CMP_RE
 from .errors import CleanFrameError
 from .recipe import Recipe, ValidationRule
 from .types import Op
@@ -58,6 +60,7 @@ def _constants_source() -> str:
     return "\n".join(
         [
             f"_NA_TOKENS = set({na_tokens!r})",
+            f"_NA_TOKENS_EXACT = set({sorted(DEFAULT_NA_TOKENS)!r})",
             f"_CURRENCY_SYMBOLS = {tuple(CURRENCY_SYMBOLS.items())!r}",
             f"_CURRENCY_WORDS = {tuple(CURRENCY_WORDS.items())!r}",
             f"_KNOWN_CODES = frozenset({sorted(_KNOWN_CODES)!r})",
@@ -65,7 +68,6 @@ def _constants_source() -> str:
             f"_UNIT_FAMILY = {dict(_UNIT_TO_FAMILY)!r}",
             f"_UNIT_ALIASES = {dict(_UNIT_ALIASES)!r}",
             f"_COMMON_DATE_FORMATS = {list(COMMON_DATE_FORMATS)!r}",
-            r"_PHONE_EXT_RE = re.compile(r'[\s,;]*(?:ext|extn|x|#)\.?\s*\d+\s*$', re.IGNORECASE)",
             r"_STRICT_NUM_RE = re.compile(r'^[+-]?\d+(\.\d+)?$')",
             r"_EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')",
             r"_URL_RE = re.compile(r'^(https?://|www\.)\S+$', re.IGNORECASE)",
@@ -94,16 +96,45 @@ def _date_source() -> str:
     return "\n" + "\n\n".join(parts) + "\n"
 
 
+def _map_source() -> str:
+    """The executor's cell mapping, embedded verbatim: it decides a mapped column's type."""
+    import inspect
+
+    from . import _util
+
+    constants = (
+        f"_UNIQUE_MAP_MIN_ROWS = {_util._UNIQUE_MAP_MIN_ROWS!r}\n"
+        f"_UNIQUE_MAP_MAX_SHARE = {_util._UNIQUE_MAP_MAX_SHARE!r}\n"
+    )
+    return "\n" + "\n\n".join([constants, *(
+        inspect.getsource(fn)
+        for fn in (
+            _util.is_pure_string,
+            _util.holds_large_ints,
+            _util._map_ints,
+            _util._map_distinct,
+            _util.map_cells,
+            _util.blankable,
+        )
+    )])
+
+
 def _fill_source() -> str:
-    """The executor's ``fill_na`` helpers, embedded verbatim."""
+    """The executor's ``fill_na`` and text-dtype helpers, embedded verbatim."""
     import inspect
 
     from . import ops
 
     return "\n" + "\n\n".join(
         inspect.getsource(fn)
-        for fn in (ops._parse_text, ops._fill_needs_object, ops._fill_missing)
-    )
+        for fn in (
+            ops._parse_text,
+            ops._fill_needs_object,
+            ops._fill_missing,
+            ops._keep_text_dtype,
+            ops._map_text,
+        )
+    ).replace("def _map_text(", "def _smap(")
 
 
 def _plugin_helpers(recipe: Recipe) -> str:
@@ -129,6 +160,16 @@ def _textparse_source() -> str:
     return "\n" + src[src.index("_WORD_RE") :]
 
 
+def _phoneparse_source() -> str:
+    """The executor's phone normaliser, embedded verbatim."""
+    import inspect
+
+    from . import _phoneparse
+
+    src = inspect.getsource(_phoneparse)
+    return "\n" + src[src.index("#: A trailing extension") :]
+
+
 def _numparse_source() -> str:
     """The executor's number parser, embedded verbatim (one implementation, not two)."""
     import inspect
@@ -146,6 +187,8 @@ Edit freely — this file has no third-party dependency. Regenerate with
 ``result.code.save(...)`` if you change the recipe.
 """
 
+from __future__ import annotations
+
 import datetime
 import re
 import unicodedata
@@ -157,17 +200,11 @@ import pandas as pd
 '''
 
 # Helper bodies mirror cleanframe.ops / cleanframe.validate scalar logic exactly.
-_HELPERS = '''
-def _smap(series, fn):
-    """Apply fn to string cells only; leave NaN and non-strings untouched."""
-    return series.map(lambda v: fn(v) if isinstance(v, str) else v)
-
-
-def _to_na(series, tokens=None, case_insensitive=True):
+_HELPERS = '''def _to_na(series, tokens=None, case_insensitive=True):
     if case_insensitive:
         toks = _NA_TOKENS if tokens is None else {str(t).strip().casefold() for t in tokens}
         return _smap(series, lambda v: np.nan if v.strip().casefold() in toks else v)
-    raw = _NA_TOKENS if tokens is None else {str(t) for t in tokens}
+    raw = _NA_TOKENS_EXACT if tokens is None else {str(t) for t in tokens}
     return _smap(series, lambda v: np.nan if v in raw else v)
 
 
@@ -217,13 +254,13 @@ def _map_values(series, mapping, case_insensitive=False):
     """normalize_values: applies to every non-missing cell, not just strings."""
     if case_insensitive:
         folded = {str(k).strip().casefold(): v for k, v in mapping.items()}
-        return series.map(lambda v: v if _is_na(v) else map_folded(folded, v))
-    return series.map(lambda v: v if _is_na(v) else map_exact(mapping, v))
+        return map_cells(series, lambda v: v if _is_na(v) else map_folded(folded, v))
+    return map_cells(series, lambda v: v if _is_na(v) else map_exact(mapping, v))
 
 
 def _parse_number(series, decimal=".", thousands=",", symbols=()):
     syms = tuple(symbols)
-    return series.map(lambda v: parse_number_text(v, decimal, thousands, syms))
+    return series.map(lambda v: parse_number_text(v, decimal, thousands, syms)).astype("float64")
 
 
 def _cast_int(series):
@@ -253,43 +290,12 @@ def _detect_currency(v, default=None):
     return default if default is not None else np.nan
 
 
-def _phone_text(v):
-    """Stringify a phone cell without inventing digits (a float column has a '.0')."""
-    if isinstance(v, float) and float(v).is_integer():
-        return str(int(v))
-    return str(v)
-
-
 def _normalize_phone(series, default_country_code=None):
-    def one(v):
-        if v is None or (isinstance(v, float) and np.isnan(v)):
-            return v
-        if isinstance(v, bool):
-            return np.nan
-        s = _PHONE_EXT_RE.sub("", _phone_text(v))
-        plus = s.strip().startswith("+")
-        digits = re.sub(r"\\D", "", s)
-        if not digits:
-            return np.nan
-        if plus:
-            return "+" + digits  # noqa: RET504
-        if digits.startswith("00"):
-            return "+" + digits[2:] if digits[2:] else np.nan
-        if default_country_code:
-            cc = re.sub(r"\\D", "", str(default_country_code))
-            if cc and digits.startswith(cc):
-                return "+" + digits
-            local = digits.lstrip("0")
-            if len(local) < 7:
-                return digits
-            return "+" + cc + local
-        return digits
-
-    return series.map(one)
+    return map_cells(series, lambda v: v if _is_na(v) else normalize_phone_text(v, default_country_code))
 
 
 def _parse_unit_scalar(v):
-    if v is None or (isinstance(v, float) and np.isnan(v)):
+    if _is_na(v):
         return None
     if isinstance(v, (int, float, bool)):
         return None
@@ -311,7 +317,7 @@ def _normalize_unit(series, to="g", emit_unit_column=False):
     for v in series.tolist():
         parsed = _parse_unit_scalar(v)
         if parsed is None:
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and not (isinstance(v, float) and np.isnan(v)):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and not _is_na(v):
                 amounts.append(float(v))
                 units.append(to)
             elif isinstance(v, str) and (bare := parse_plain_number(v.strip())) is not None:
@@ -336,10 +342,12 @@ def _normalize_unit(series, to="g", emit_unit_column=False):
 
 def _to_bool(series):
     def one(v):
-        if v is None or (isinstance(v, float) and np.isnan(v)):
+        if _is_na(v):
             return pd.NA
         if isinstance(v, bool):
             return v
+        if not isinstance(v, str) and v in (0, 1):
+            return bool(v)
         t = str(v).strip().casefold()
         if t in _TRUE_TOKENS:
             return True
@@ -394,7 +402,10 @@ def _v_in(s, values):
             as_str.update(_BOOL_SPELLINGS[v])
         else:
             as_str.add(str(v))
-    return s.isna() | s.isin(values) | s.astype(str).isin(as_str)
+    blank = s.isna()
+    if blank.all():
+        return blank
+    return blank | s.isin(values) | s.astype(str).isin(as_str)
 
 
 def _v_matches(s, pattern):
@@ -561,7 +572,7 @@ def _emit_column_op(op: Op, source: str, unsupported: list[str] | None = None) -
         return _EMITTERS[op.name](op.params, source)
     if op.name == "to_na":
         tokens = op.params.get("tokens")
-        arg = f", tokens={list(tokens)!r}" if tokens else ""
+        arg = f", tokens={list(tokens)!r}" if tokens is not None else ""
         if op.params.get("case_insensitive", True) is False:
             arg += ", case_insensitive=False"
         return [f"    {_col(source)} = _to_na({_col(source)}{arg})"]
@@ -588,7 +599,6 @@ def _emit_column_op(op: Op, source: str, unsupported: list[str] | None = None) -
 
 # -- validation emission -----------------------------------------------------
 _NAMED_VALIDATORS = {"not_null", "unique", "valid_email", "valid_url", "valid_phone"}
-_CMP_RE = re.compile(r"^(>=|<=|==|!=|>|<)\s*(-?\d+(?:\.\d+)?)$")
 
 
 def _membership_values(rule: ValidationRule) -> list:
@@ -664,7 +674,9 @@ def _emit_validations(rules: list[ValidationRule], unsupported: list[str]) -> li
     # Null-blank against the snapshot (masks were all computed pre-null), then drop once.
     for i, col in null_targets:
         lines.append(f"    if {col!r} in df.columns:")
-        lines.append(f"        df.loc[~_pass{i}, {col!r}] = np.nan")
+        lines.append(f"        if not _pass{i}.all():")
+        lines.append(f"            df[{col!r}] = blankable(df[{col!r}])")
+        lines.append(f"            df.loc[~_pass{i}, {col!r}] = np.nan")
     lines.append("    df = df[~_remove]")
     return lines
 
@@ -707,10 +719,17 @@ def generate_code(
                     f"        df[{col_recipe.source!r}].map(lambda v: check_currency_text("
                     f"v, {col_recipe.currency!r}, _CURRENCY_SYMBOLS, _CURRENCY_WORDS, _KNOWN_CODES))"
                 )
+            if col_recipe.ops:
+                lines.append(f"        _dtype = df[{col_recipe.source!r}].dtype")
             for op in col_recipe.ops:
                 lines.extend(
                     "    " + ln if ln.strip() else ln
                     for ln in _emit_column_op(op, col_recipe.source, unsupported)
+                )
+            if col_recipe.ops:
+                lines.append(
+                    f"        df[{col_recipe.source!r}] = "
+                    f"_keep_text_dtype(df[{col_recipe.source!r}], _dtype)"
                 )
             lines.append("    else:")
             lines.append(
@@ -775,13 +794,30 @@ def generate_code(
     helpers = [
         _constants_source(),
         _numparse_source(),
+        _phoneparse_source(),
         _textparse_source(),
         _date_source(),
+        _map_source(),
         _fill_source(),
         _HELPERS,
         _plugin_helpers(recipe),
     ]
-    return "\n".join([_DOC_AND_IMPORTS, *lines, *banner, *helpers, ""])
+    source = "\n".join([_DOC_AND_IMPORTS, *lines, *banner, *helpers, ""])
+    if func_name != "clean" and func_name in _names_used(source):
+        raise CleanFrameError(
+            f"func_name {func_name!r} is a name the generated module uses itself. Choose another."
+        )
+    return source
+
+
+def _names_used(source: str) -> set[str]:
+    """Names the module reads or imports; a function called like one of them would break it."""
+    tree = ast.parse(source)
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.asname or alias.name for alias in node.names)
+    return names
 
 
 __all__ = ["generate_code"]

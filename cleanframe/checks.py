@@ -95,7 +95,7 @@ def _valid_phone(series: pd.Series) -> pd.Series:
 # Load-time name guard
 # ---------------------------------------------------------------------------
 #: A comparison expression, e.g. ``">= 0"``. Shared with the mask builder.
-_CMP_RE = re.compile(r"^(>=|<=|==|!=|>|<)\s*(-?\d+(?:\.\d+)?)$")
+_CMP_RE = re.compile(r"^(>=|<=|==|!=|>|<)\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$")
 
 #: Expression forms that are checks in their own right rather than a registry name.
 _EXPRESSION_PREFIXES = ("in ", "in[", "matches", "regex")

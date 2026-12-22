@@ -13,9 +13,10 @@ import re
 
 import pandas as pd
 
-from .._util import sample_non_null
+from .._phoneparse import phone_text
+from .._util import sample_non_null, token_set
 from ..issues import Issues, _cap_examples
-from ..profile import EMAIL_RE, _name_hint
+from ..profile import EMAIL_RE, _looks_phone, contact_hint
 from ..types import Op, Severity
 from .base import DetectorContext, detector
 
@@ -27,7 +28,7 @@ def detect_emails(series: pd.Series, ctx: DetectorContext) -> Issues:
     cp = ctx.column_profile
     if cp is None or cp.count == 0:
         return issues
-    if cp.semantic_type != "email" and not _name_hint(ctx.column or "", "email"):
+    if cp.semantic_type != "email" and not contact_hint(ctx.column or "", "email"):
         return issues
 
     values = [v for v in sample_non_null(series) if isinstance(v, str)]
@@ -36,8 +37,12 @@ def detect_emails(series: pd.Series, ctx: DetectorContext) -> Issues:
 
     invalid = [v for v in values if not EMAIL_RE.match(v.strip().lower())]
     needs_norm = [v for v in values if v != v.strip().lower()]
+    valid = len(values) - len(invalid)
+    if not valid and "email" not in token_set(ctx.column or ""):
+        return issues  # "Mail code": the name alone does not make these addresses
 
-    if needs_norm:
+    # Lowercasing is only safe on addresses, so most of the column must be some.
+    if needs_norm and valid >= 0.5 * len(values):
         issues.add(
             "email_normalization",
             f"{len(needs_norm)} email(s) need trimming/lowercasing",
@@ -64,11 +69,18 @@ def detect_phones(series: pd.Series, ctx: DetectorContext) -> Issues:
     cp = ctx.column_profile
     if cp is None or cp.count == 0:
         return issues
-    if cp.semantic_type != "phone" and not _name_hint(ctx.column or "", "phone"):
+    if cp.semantic_type != "phone" and not contact_hint(ctx.column or "", "phone"):
+        return issues
+    if cp.semantic_type in ("boolean", "date", "datetime"):
         return issues
 
-    values = [v if isinstance(v, str) else str(v) for v in sample_non_null(series)]
+    values = [v if isinstance(v, str) else phone_text(v) for v in sample_non_null(series)]
     if not values:
+        return issues
+    # The op keeps nothing but digits, so the values have to be numbers people dial; a name
+    # such as "contact" or "phone type" is not evidence of that.
+    phones = sum(_looks_phone(v) or (v.strip().isdigit() and 7 <= len(v.strip()) <= 15) for v in values)
+    if phones < 0.5 * len(values):
         return issues
 
     digit_counts = [len(re.sub(r"\D", "", v)) for v in values]

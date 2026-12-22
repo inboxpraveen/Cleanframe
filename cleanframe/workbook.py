@@ -27,7 +27,14 @@ from ._util import ensure_parent, load_yaml, read_text, temporary_sibling, write
 from ._version import __version__
 from .dataio import excel_sheet_names
 from .drift import DriftFinding, DriftReport
-from .errors import CleanFrameError, CleanFrameWarning, DriftError, RecipeError, ValidationFailure
+from .errors import (
+    CleanFrameError,
+    CleanFrameWarning,
+    DriftError,
+    OutputError,
+    RecipeError,
+    ValidationFailure,
+)
 from .gates import QualityGate, QualityGateFailure
 from .recipe import Recipe
 from .result import CleanResult
@@ -99,6 +106,17 @@ def load_recipe(path: str | Path) -> Recipe | WorkbookRecipe:
 # ---------------------------------------------------------------------------
 # Workbook result
 # ---------------------------------------------------------------------------
+def check_workbook_output(path: str | Path) -> Path:
+    """Refuse a name that is not .xlsx: the bytes written are always .xlsx."""
+    path = Path(path)
+    if path.suffix.lower() != ".xlsx":
+        raise OutputError(
+            f"Cannot write {path.name}: a cleaned workbook is written as .xlsx. Name the output "
+            "with .xlsx, or clean one sheet on its own (--sheet NAME) for another format."
+        )
+    return path
+
+
 @dataclass
 class WorkbookResult:
     """The outcome of cleaning a workbook: a :class:`CleanResult` per cleaned sheet,
@@ -136,7 +154,7 @@ class WorkbookResult:
         — re-emitting through pandas keeps data but drops formulas/formatting, so an
         in-place rewrite could silently destroy a rich workbook.
         """
-        path = Path(path)
+        path = check_workbook_output(path)
         if (
             self.source
             and Path(self.source).exists()
@@ -149,9 +167,27 @@ class WorkbookResult:
                 "or pass overwrite=True if you accept a data-only rewrite."
             )
         ensure_parent(path)
-        with temporary_sibling(path) as tmp:
-            self._write_sheets(tmp)
-            os.replace(tmp, path)
+        held = {name: len(r.quarantine) for name, r in self.sheets.items() if r.has_quarantine}
+        if held:
+            detail = ", ".join(f"{name} ({n:,})" for name, n in held.items())
+            warnings.warn(
+                f"CleanFrame: {sum(held.values()):,} row(s) quarantined by validation are not in "
+                f"{path.name} and were not saved: {detail}. Read them from "
+                "result.sheets[NAME].quarantine, or clean that sheet on its own with "
+                "--sheet NAME --quarantine FILE.",
+                CleanFrameWarning,
+                stacklevel=2,
+            )
+        try:
+            with temporary_sibling(path) as tmp:
+                self._write_sheets(tmp)
+                os.replace(tmp, path)
+        except CleanFrameError:
+            raise
+        except OSError as exc:
+            raise OutputError(f"Could not write {path}: {exc}.") from exc
+        except Exception as exc:  # noqa: BLE001 - IO boundary
+            raise OutputError(f"Could not write {path.name}: {type(exc).__name__}: {exc}.") from exc
         return path
 
     def _write_sheets(self, tmp: Path) -> None:
@@ -319,10 +355,14 @@ def clean_workbook(
 
     ``sheets`` limits which tabs are cleaned; the rest are kept verbatim for write-back.
     ``text=True`` reads every cell of every sheet verbatim and records that in each
-    sheet's recipe, so :func:`apply_workbook` replays the same read.
+    sheet's recipe, so :func:`apply_workbook` replays the same read. ``max_tokens_budget``
+    caps the model calls of all sheets together.
     """
     from .api import clean
+    from .llm import TokenBudget
 
+    # One budget for the run, not one per sheet.
+    budget = TokenBudget.of(clean_kwargs.pop("max_tokens_budget", None))
     frames, order, source = _load_all_sheets(data, text=text)
     selected = _sheet_selection(sheets) or order
     missing = [s for s in selected if s not in frames]
@@ -343,6 +383,7 @@ def clean_workbook(
                 options=options,
                 text=text,
                 source=f"{source}#{name}" if source else name,
+                max_tokens_budget=budget,  # type: ignore[arg-type]  # shared, see above
                 **clean_kwargs,
             )
         else:

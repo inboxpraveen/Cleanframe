@@ -80,7 +80,10 @@ the same workflow: they return structured JSON and refuse unsafe writes.
    ```
 
    `--update` drafts a patch: renamed columns repointed, new date formats added; structural
-   changes are only reported. Show the patch to the user. Once they approve, apply with
+   changes are only reported. For a change the user has agreed to, add `--accept KIND:COLUMN`
+   (`new_column`, `missing_column`, `dtype_change`, `blank_column`, `null_rate_change`,
+   `format_drift` or `unmapped_spelling`) or `--rename OLD=NEW`. Never accept one on your own.
+   Show the patch to the user. Once they approve, apply with
    `--recipe data.patched.yaml` and keep the reviewed recipe in git.
 
 6. **Optional: plain pandas.** Export the *reviewed* recipe as a standalone script with no
@@ -216,8 +219,10 @@ def acme_normalize_sku(series):
 ```
 
 Use it in a recipe (`ops: [acme_normalize_sku]`) and load it with
-`cleanframe apply --plugin my_pkg.cleanframe_plugin ...`, with `CLEANFRAME_PLUGINS=my_pkg.cleanframe_plugin`,
-or with an entry point in the `cleanframe.plugins` group. Ops must be pure and deterministic. Pass
-`codegen=` to make the op exportable as standalone code. Detectors (`@cf.detector`) and validators
+`python -m cleanframe apply --plugin my_pkg.cleanframe_plugin ...` from the folder that holds
+`my_pkg/`. The bare `cleanframe` command does not look in the current folder: use it once `my_pkg`
+is installed (`pip install -e .`) or on `PYTHONPATH`. `CLEANFRAME_PLUGINS=my_pkg.cleanframe_plugin`
+or an entry point in the `cleanframe.plugins` group loads it without the flag. Ops must be pure and
+deterministic. Pass `codegen=` to make the op exportable as standalone code. Detectors (`@cf.detector`) and validators
 (`@cf.validator`) work the same way. Guide:
 https://github.com/inboxpraveen/Cleanframe/blob/main/docs/plugins.md

@@ -8,7 +8,7 @@ This page covers scale, safety, and operational practices for production dataset
 ```text
 1. One-time (or rare):  cf.clean(...) → review recipe in PR → commit YAML
 2. Every file:          cf.apply_recipe(...) with on_drift="error"
-3. On DriftError:       cf.suggest_update(...) → human review → merge
+3. On DriftError:       cf.suggest_update(..., accept=[...]) → human review → merge
 ```
 
 Never call an LLM on every nightly batch. Plan once; replay forever.
@@ -16,6 +16,31 @@ Never call an LLM on every nightly batch. Plan once; replay forever.
 Replay the reviewed draft against a known batch before merging it. A draft
 with `meta.unresolved_drift` still stops on the incoming file. Restore the
 expected input or update the contract and review the new recipe.
+
+## When the source changes
+
+Replay compares each file with the recipe's fingerprint and stops before anything is written.
+`suggest` shows the findings; `--update` writes a patched recipe for you to review.
+
+```bash
+cleanframe suggest march.csv --recipe orders.recipe.yaml                       # what changed
+cleanframe suggest march.csv --recipe orders.recipe.yaml --update \
+    --accept new_column:Discount --rename Qty=Units --in-place                  # repair it
+cleanframe apply march.csv --recipe orders.recipe.yaml --out march.clean.csv
+```
+
+Approve findings by name. An unnamed finding keeps stopping replay, so accepting a new column
+cannot also hide a missing one. After `dtype_change` or `blank_column` is accepted, the original
+layout still passes, so one odd file does not break the next normal one. The patch changes only
+what you accepted: hand edits and other columns stay as they are, and no model is called.
+
+What drift checks cannot see, because the file still looks valid:
+
+- a scale change, such as an amount that switches from rupees to paise;
+- a switch between `05/06/2024` as 5 June and as 6 May when no day in the file is above 12;
+- a value that is well formed but wrong.
+
+Use validation rules (`">= 0"`, `"<= 100000"`, `in`) and a gate for those.
 
 ## Check a batch before publishing
 
@@ -42,6 +67,10 @@ result = cf.apply_recipe(
 )
 print(result.replay_counts())
 ```
+
+`max_null_increase=0.1` also fails a batch in which any column's blank share rose by more
+than 10 points above the share recorded in the recipe. It needs the drift check and a recipe
+with `null_share` (saved by 0.9.0 or later).
 
 Each limit is optional and inclusive. A row failing multiple quarantine checks
 counts once. The rate divides those rows by the input row count and is zero
@@ -127,13 +156,15 @@ Streaming first scans the input, then replays the recipe. Chunked reads must agr
 later chunk can infer a different type from an earlier one and render the same
 value differently (`2` vs `2.0`). The first pass is a bounded-memory scan that
 learns the types a whole-frame read would infer (an integer column with a blank
-anywhere becomes float, text anywhere makes the column text) and checks schema
+anywhere becomes float, or `Int64` when a float would round a value; text anywhere makes the
+column text) and checks schema
 and date-format drift across **every** row, so a drifted file, or a blank
 beyond the first 200 rows, is refused with a `DriftError` exactly as
 `apply_recipe` would, before any output exists. The second pass cleans and
 writes, with those types pinned, so the streamed file is byte-identical to a
 whole-frame replay in every drift mode (including `on_drift="warn"` /
-`check_drift=False`). A value that cannot be read is a `CleanFrameError` naming
+`check_drift=False`). When a result's type depends on the whole file (`round` giving whole
+numbers in one chunk and decimals in the next), one more pass runs with that type fixed. A value that cannot be read is a `CleanFrameError` naming
 the chunk, never a raw pandas exception. A CSV column of booleans with blanks
 streams as `True`/`False`/missing, as a whole-file read gives it. A column that mixes
 booleans with other text across chunks has no chunk-independent equivalent and is

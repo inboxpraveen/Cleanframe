@@ -17,7 +17,7 @@ Accepted by every subcommand:
 | `--verbose`, `-v` | Print the run log: skipped columns, quarantine reasons, values an op could not parse (emitted by `clean` and `apply`), and turn on the library's `logging` output at INFO |
 | `--json` | Print **one** machine-readable JSON summary on stdout; every human-readable line moves to stderr (see [`--json`](#--json-run-summary)) |
 | `--plugin MODULE` | Import `MODULE` first so its custom ops/detectors are available (repeatable) |
-| `--no-plugins` | Do not auto-load installed `cleanframe.plugins` entry points or `CLEANFRAME_PLUGINS` |
+| `--no-plugins` | Do not auto-load installed `cleanframe.plugins` entry points or `CLEANFRAME_PLUGINS`, also when a recipe names an unknown op |
 | `--debug` | Print a traceback on an internal error instead of a one-line message; the `CLEANFRAME_DEBUG=1` environment variable does the same |
 | `--help`, `-h` | Show usage |
 
@@ -120,7 +120,7 @@ cleanframe clean examples/messy_customers.csv \
 | `--quarantine PATH` | Write quarantined rows to this file |
 | `--schema PATH` | Target schema YAML |
 | `--llm provider/model` | LLM planner, e.g. `anthropic/claude-sonnet-4-6`, `openrouter/anthropic/claude-sonnet-4`, `groq/llama-3.3-70b-versatile` |
-| `--max-tokens N` | LLM token budget cap |
+| `--max-tokens N` | Token cap for all `--llm` and `--decide` calls of the run |
 | `--llm-exposure none\|metadata\|sample` | What the LLM may see (default: `metadata`, which excludes raw cells) |
 | `--no-llm-fallback` | Fail instead of degrading to the rules planner when an LLM or decision call fails |
 | `--decide SPEC` | Decision backend for the judgment calls rules leave open: `typesafe/jev-latest`, `openrouter/typesafe/jev-1.14`, `openrouter/liquid/d1-ultra`, `systemone/MODEL`, `rules`, or any `--llm` spec (see [Decision models](decisions.md)). Category questions need `--llm-exposure sample` |
@@ -160,6 +160,7 @@ cleanframe apply new.csv --recipe customer.recipe.yaml --force   # ignore drift 
 | `--max-quarantined N` | Allow at most N distinct quarantined rows |
 | `--max-quarantine-rate F` | Allow at most fraction F of input rows in quarantine (0 to 1) |
 | `--max-parse-losses N` | Allow at most N source cells lost during transforms, including later fills |
+| `--max-null-increase F` | Allow the blank share of any column to rise by at most F (0 to 1) above the share recorded in the recipe |
 
 Also takes the selection flags plus `--sep`, `--encoding`, `--text`.
 
@@ -174,6 +175,7 @@ Detect drift and optionally write a patched recipe.
 ```bash
 cleanframe suggest new.csv --recipe customer.recipe.yaml
 cleanframe suggest new.csv --recipe customer.recipe.yaml --update -o patched.recipe.yaml
+cleanframe suggest new.csv --recipe customer.recipe.yaml --update --accept new_column:Tax --rename Qty=Units
 ```
 
 | Flag | Meaning |
@@ -182,6 +184,8 @@ cleanframe suggest new.csv --recipe customer.recipe.yaml --update -o patched.rec
 | `--update` | Write a patched recipe |
 | `--out PATH`, `-o` | Where to write the patched recipe (default: `<recipe>.patched.yaml`) |
 | `--in-place` | With `--update`, overwrite the recipe file |
+| `--accept KIND[:COLUMN]` | With `--update`, approve a finding and repair the recipe for it. Repeatable. Kinds: `new_column`, `missing_column`, `dtype_change`, `blank_column`, `null_rate_change`, `format_drift`, `unmapped_spelling` ([what each does](api-reference.md#cfsuggest_updatedata-recipe--acceptnone-renamesnone-outnone-kwargs--recipe-driftreport)) |
+| `--rename OLD=NEW` | With `--update`, say which new column replaces a missing one. Repeatable |
 
 Also takes the selection flags.
 
@@ -270,7 +274,7 @@ human-readable output goes to stderr, so `cleanframe ... --json | jq` is safe in
 
 ```json
 {
-  "cleanframe_version": "0.8.1",
+  "cleanframe_version": "0.9.0",
   "command": "apply",
   "input": "incoming.csv",
   "status": "ok",

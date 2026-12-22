@@ -479,14 +479,15 @@ class FakeLLM:
 
 def test_llm_adapter_normalises_probabilities_and_is_uncalibrated():
     reply = json.dumps(
-        {"answers": {"pick": {"probabilities": {"a": 2, "b": 6, "junk": 9}}, "yes": {"probabilities": {"yes": 0.7}}}}
+        {"answers": {"pick": {"probabilities": {"a": 25, "b": 75}}, "yes": {"probabilities": {"yes": 0.7}},
+                     "rate": {"probabilities": {"0": 0.5, "junk": 0.5}}}}
     )
     client = LLMDecisionClient(FakeLLM("Sure! " + reply))
     resp = client.decide("state", QUESTIONS)
     assert client.calibrated is False and resp.model == "llm:fake-llm"
     assert resp.answers["pick"].choice == "b" and resp.answers["pick"].probabilities["b"] == pytest.approx(0.75)
-    assert resp.answers["yes"].p_yes == pytest.approx(1.0)  # "no" omitted counts as 0
-    assert "rate" not in resp.answers
+    assert resp.answers["yes"].p_yes == pytest.approx(0.7)  # the missing 0.3 is not "yes"
+    assert "rate" not in resp.answers  # half of it went to a level that was not offered
     with pytest.raises(DecisionError):
         LLMDecisionClient(FakeLLM("no json here")).decide("state", QUESTIONS)
 

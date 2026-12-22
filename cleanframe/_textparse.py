@@ -25,12 +25,23 @@ def _cap_word(word: str) -> str:
     return word[:1].upper() + word[1:].lower()
 
 
+#: Anything but ASCII letters and simple separators: a digit, an underscore, an
+#: apostrophe or an accented letter needs the word-by-word rules below.
+_NOT_PLAIN_RE = re.compile(r"[^A-Za-z .,&/()-]")
+
+
 def title_case_text(text: str) -> str:
     """Whitespace-collapsed title case that survives ordinals and apostrophes.
 
     ``str.title()`` turns ``"3rd street"`` into ``"3Rd Street"`` and ``"don't"`` into
     ``"Don'T"``; this does not.
     """
+    # Shortcuts for the text most columns hold; the rules at the end give the same result.
+    if text.isascii():
+        if text.replace(" ", "").isalnum():
+            return " ".join([word.capitalize() for word in text.split()])
+        if _NOT_PLAIN_RE.search(text) is None:
+            return " ".join(text.split()).title()
     collapsed = re.sub(r"\s+", " ", text).strip()
     return _WORD_RE.sub(lambda m: _cap_word(m.group(0)), collapsed)
 
@@ -41,8 +52,11 @@ def map_exact(mapping, v):
     A recipe key written as ``1`` (YAML reads a plain key as text) must still find the
     cell ``1.0`` that a NaN in an integer column turned into a float.
     """
-    if v in mapping:
-        return mapping[v]
+    try:
+        if v in mapping:
+            return mapping[v]
+    except TypeError:  # an unhashable cell (a list, a dict) is never a mapping key
+        return v
     key = str(v)
     if key in mapping:
         return mapping[key]

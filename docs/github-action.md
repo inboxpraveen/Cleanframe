@@ -6,7 +6,7 @@ drifted from its recipe or a validation fails, and writes a per-file table to th
 summary.
 
 ```yaml
-- uses: inboxpraveen/Cleanframe/action@v0.8.1
+- uses: inboxpraveen/Cleanframe/action@v0.9.0
   with:
     files: data/incoming/*.csv
     recipe: recipes/customer.recipe.yaml
@@ -77,6 +77,7 @@ that would replace another matched input is rejected before writing.
 | `max-quarantined` | *(empty)* | Maximum distinct rows held per file or processed sheet |
 | `max-quarantine-rate` | *(empty)* | Maximum fraction of input rows held, from 0 to 1 |
 | `max-parse-losses` | *(empty)* | Maximum source cells lost to parse failures, including subsequent fills |
+| `max-null-increase` | *(empty)* | Maximum rise in any column's share of blank cells since the recipe was planned, from 0 to 1. Needs CleanFrame 0.9 or later and a recipe that records those shares |
 | `cleanframe-version` | *(empty)* | An exact version (`0.5.0`), a specifier (`>=0.5,<0.6`) or `latest`. Empty matches the action's ref. The minimum is `0.4.0` |
 | `python-version` | `"3.12"` | 3.10 or later. Quote it, because YAML reads `3.10` as `3.1`. Empty uses the runner's `python3`/`python` |
 | `extra-packages` | *(empty)* | Extra pip requirements: `openpyxl` (Excel), `pyarrow` (Parquet), or a [plugin](plugins.md) package |
@@ -170,7 +171,7 @@ Full YAML for each setup: [`action/README.md`](../action/README.md#recipes).
 
 | `uses:` | `cleanframe-version` empty installs |
 |---------|-------------------------------------|
-| `inboxpraveen/Cleanframe/action@v0.8.1` | CleanFrame **from the same checkout** as the action, so action and library are one release |
+| `inboxpraveen/Cleanframe/action@v0.9.0` | CleanFrame **from the same checkout** as the action, so action and library are one release |
 | `inboxpraveen/cleanframe-action@v1` (Marketplace) | The CleanFrame release pinned by that action release |
 
 For a fully reproducible run, pin a tag or commit SHA in `uses:` and set

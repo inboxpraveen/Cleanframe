@@ -26,14 +26,16 @@ import logging
 import os
 import re
 import time
+import unicodedata
 import warnings
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 import pandas as pd
 
 from ._util import DETECTOR_SAMPLE_CAP, sample_non_null
-from .errors import BudgetExceeded, CleanFrameWarning, LLMError
+from .errors import BudgetExceeded, CleanFrameWarning, LLMError, RequestNotSent
 from .issues import Issues
 from .ops import list_ops
 from .profile import DataFrameProfile
@@ -86,6 +88,50 @@ class LLMClient(Protocol):
         self, system: str, user: str, *, max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     ) -> LLMResponse:
         """Return the model's reply plus token accounting."""
+
+
+def usable_key(key: str | None, source: str) -> str | None:
+    """``key`` without surrounding whitespace, or ``None`` when it is empty.
+
+    A key an HTTP header cannot carry (a two-line secret, a curly quote) is refused here
+    without quoting it: the HTTP layer would print the whole header in its own error.
+    """
+    key = (key or "").strip()
+    if not key:
+        return None
+    if not key.isascii() or not key.isprintable() or " " in key:
+        raise RequestNotSent(
+            f"{source} is not a usable API key: it contains a space, a line break or a "
+            "non-ASCII character. Check how it was copied."
+        )
+    return key
+
+
+def redact(text: str, key: str | None) -> str:
+    """``text`` with ``key`` blanked out."""
+    return text.replace(key, "[redacted]") if key else text
+
+
+#: Placeholder keys of local servers. They are no secret, and appear in ordinary text.
+_LOCAL_KEYS = frozenset({"ollama", "lmstudio"})
+
+
+class _KeyGuard:
+    """Shared by the SDK adapters: checks the key, and keeps it out of every error."""
+
+    _api_key: str | None
+
+    def _complete(self, key: str | None, system: str, user: str, max_tokens: int) -> LLMResponse:
+        raise NotImplementedError
+
+    def _guarded(self, source: str, system: str, user: str, max_tokens: int) -> LLMResponse:
+        key = usable_key(self._api_key, source)
+        try:
+            return self._complete(key, system, user, max_tokens)
+        except Exception as exc:  # noqa: BLE001 - re-raised, only the text is checked
+            if key and key not in _LOCAL_KEYS and key in str(exc):
+                raise LLMError(redact(str(exc), key)) from None
+            raise
 
 
 def _timeout(sdk: Any) -> Any:
@@ -149,7 +195,7 @@ def check_answer(response: LLMResponse, max_tokens: int) -> None:
     raise LLMError(f"The model returned an empty answer{reason}.")
 
 
-class AnthropicClient:
+class AnthropicClient(_KeyGuard):
     """Adapter for the Anthropic Messages API. Requires ``anthropic`` + ``ANTHROPIC_API_KEY``."""
 
     def __init__(self, model: str, api_key: str | None = None) -> None:
@@ -159,14 +205,17 @@ class AnthropicClient:
     def complete(
         self, system: str, user: str, *, max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     ) -> LLMResponse:
-        if not self._api_key:
-            raise LLMError("ANTHROPIC_API_KEY is not set.")
+        return self._guarded("ANTHROPIC_API_KEY", system, user, max_tokens)
+
+    def _complete(self, key: str | None, system: str, user: str, max_tokens: int) -> LLMResponse:
+        if not key:
+            raise RequestNotSent("ANTHROPIC_API_KEY is not set.")
         try:
             import anthropic
         except ImportError as exc:  # pragma: no cover - optional dep
-            raise LLMError("The 'anthropic' package is required. Install cleanframe-engine[llm].") from exc
+            raise RequestNotSent("The 'anthropic' package is required. Install cleanframe-engine[llm].") from exc
         client = anthropic.Anthropic(
-            api_key=self._api_key, timeout=_timeout(anthropic), max_retries=LLM_MAX_RETRIES
+            api_key=key, timeout=_timeout(anthropic), max_retries=LLM_MAX_RETRIES
         )
         start = time.perf_counter()
         while True:
@@ -196,7 +245,7 @@ class AnthropicClient:
         return response
 
 
-class OpenAIClient:
+class OpenAIClient(_KeyGuard):
     """Adapter for OpenAI Chat Completions and any OpenAI-compatible endpoint.
 
     Used for OpenAI, OpenRouter, Groq, Together, DeepSeek, Mistral, Gemini's
@@ -225,16 +274,19 @@ class OpenAIClient:
     def complete(
         self, system: str, user: str, *, max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     ) -> LLMResponse:
-        if not self._api_key:
-            raise LLMError(
+        return self._guarded(self._key_env, system, user, max_tokens)
+
+    def _complete(self, key: str | None, system: str, user: str, max_tokens: int) -> LLMResponse:
+        if not key:
+            raise RequestNotSent(
                 f"{self._key_env} is not set. Set it, or pass api_key= to the client."
             )
         try:
             import openai
         except ImportError as exc:  # pragma: no cover - optional dep
-            raise LLMError("The 'openai' package is required. Install cleanframe-engine[llm].") from exc
+            raise RequestNotSent("The 'openai' package is required. Install cleanframe-engine[llm].") from exc
         kwargs: dict[str, Any] = {
-            "api_key": self._api_key,
+            "api_key": key,
             "timeout": _timeout(openai),
             "max_retries": LLM_MAX_RETRIES,
         }
@@ -500,9 +552,32 @@ def _sketch(value: str) -> str:
 PROMPT_SKETCH_CHARS = 40
 
 
+def _hide_symbols(value: str) -> str:
+    """Replace the non-ASCII characters :func:`_sketch` would pass through unmasked.
+
+    Vowel signs and tone marks belong to the letter before them, ``½`` and ``Ⅷ`` are
+    numbers, and a pictograph is a value of its own (a mood, a rating). Currency signs,
+    punctuation, ``°`` and ``№`` stay: they are the structure a pattern is for.
+    """
+    if value.isascii():
+        return value
+    out: list[str] = []
+    for ch in value:
+        category = unicodedata.category(ch)
+        if category[0] == "M":
+            continue
+        if category in ("Nl", "No"):
+            ch = "9"
+        elif category in ("Cn", "Co", "Cs") or (category in ("So", "Sk") and ch >= "\u2190"):
+            ch = "□"
+        out.append(ch)
+    return "".join(out)
+
+
 def _prompt_sketch(value: str) -> str:
-    """:func:`_sketch`, capped at :data:`PROMPT_SKETCH_CHARS` so prose stays cheap."""
-    sketch = _sketch(value)
+    """:func:`_sketch` for a model: symbols hidden, and capped at
+    :data:`PROMPT_SKETCH_CHARS` so prose stays cheap."""
+    sketch = _sketch(_hide_symbols(value))
     if len(sketch) <= PROMPT_SKETCH_CHARS:
         return sketch
     return sketch[: PROMPT_SKETCH_CHARS - 1] + "…"
@@ -516,6 +591,14 @@ def value_sketches(series: pd.Series, k: int = 3) -> list[str]:
         counts[s] = counts.get(s, 0) + 1
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     return [s for s, _ in ranked[:k]]
+
+
+#: Contacts inside a text or category value. A phone number needs ten digits here: a
+#: shorter run may be an order number the model needs to see, and a date is no phone.
+_EMAIL_IN_TEXT = re.compile(r"[^\s@<>,;:()]+@[^\s@<>,;:()]+\.\w+")
+_PHONE_IN_TEXT = re.compile(
+    r"(?<![\w.,/-])(?!\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\+?\(?\d(?:[\s().-]{0,3}\d){9,14}(?!\w)"
+)
 
 
 def _anonymize_value(value: Any, semantic_type: str) -> str:
@@ -533,6 +616,9 @@ def _anonymize_value(value: Any, semantic_type: str) -> str:
     # Categories / text: keep short tokens (city names help planning) but mask long strings.
     if len(s) > 24:
         return _prompt_sketch(s)
+    if semantic_type in ("text", "categorical"):
+        # A column that mixes emails and phone numbers is typed as text.
+        s = _PHONE_IN_TEXT.sub("+XXXXXXXXXX", _EMAIL_IN_TEXT.sub("user@example.com", s))
     return s
 
 
@@ -557,6 +643,66 @@ def _sample_for_llm(cp: Any, series: pd.Series, *, k: int = 5) -> list[str]:
         if len(out) >= k:
             break
     return out
+
+
+#: A column name that is itself a value of the column's type. Years, dates and number
+#: ranges over counts are ordinary headers of a pivoted table, so they do not match.
+_EMAIL_NAME = re.compile(r"[^@\s]+@[^@\s]+\.\w+")
+_PHONE_NAME = re.compile(r"\+?\(?\d(?:[\s().-]{0,3}\d){6,14}")
+_LONG_NUMBER_NAME = re.compile(r"\+?\d{9,15}")
+_DATE_NAME = re.compile(r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b.*")
+_NAME_SHAPES = {
+    "email": _EMAIL_NAME, "phone": _PHONE_NAME, "integer": _LONG_NUMBER_NAME, "id": _LONG_NUMBER_NAME,
+    "date": _DATE_NAME, "datetime": _DATE_NAME,
+}
+
+
+def refuse_headerless(profile: DataFrameProfile, exposure: LLMExposure) -> None:
+    """Raise when the column names are the first data row and only metadata may be sent.
+
+    Column names are metadata, so the first row of a file without a header would be sent
+    verbatim. A plan keyed by one month's values is useless next month anyway.
+    """
+    if exposure is not LLMExposure.METADATA:
+        return
+    numbers = [
+        n for n, cp in enumerate(profile.columns, start=1)
+        if (shape := _NAME_SHAPES.get(cp.semantic_type)) and shape.fullmatch(cp.name.strip())
+    ]
+    if numbers:
+        raise RequestNotSent(
+            f"The file seems to have no header row: the name of column {numbers[0]} looks like "
+            "one of its values. Nothing was sent, because column names go to the model. Give "
+            "the columns names first (add a header line, or set df.columns)."
+        )
+
+
+def _schema_metadata(schema: Any, exposure: LLMExposure) -> dict:
+    """The target schema as a model may see it.
+
+    ``infer_schema`` fills ``allowed_values`` from the cells, so the list needs sample
+    exposure. The planner adds the full membership rule to the recipe itself.
+    """
+    out = schema.to_dict()
+    if exposure is not LLMExposure.SAMPLE:
+        for spec in out["columns"].values():
+            values = spec.pop("allowed_values", None)
+            if values is not None:
+                spec["allowed_values_count"] = len(values)
+    return out
+
+
+def _grouped_issues(issues: Iterable[Any]) -> list[dict[str, Any]]:
+    """Each kind of issue once, with its columns: a wide file repeats a few kinds."""
+    groups: dict[tuple[str, str], list[str]] = {}
+    for issue in issues:
+        columns = groups.setdefault((issue.kind, issue.severity.value), [])
+        if issue.column is not None and issue.column not in columns:
+            columns.append(issue.column)
+    return [
+        {"kind": kind, "severity": severity, **({"columns": columns} if columns else {})}
+        for (kind, severity), columns in groups.items()
+    ]
 
 
 def build_metadata(
@@ -593,17 +739,10 @@ def build_metadata(
         # Only the structured facts of each issue are forwarded — NOT the free-text
         # message, which can embed a raw cell value (a constant column's value, a
         # disguised-null token, …). Under METADATA exposure no raw value may leave.
-        "detected_issues": [
-            {
-                "column": i.column,
-                "kind": i.kind,
-                "severity": i.severity.value,
-            }
-            for i in issues
-        ],
+        "detected_issues": _grouped_issues(issues),
     })
     if schema is not None:
-        payload["target_schema"] = schema.to_dict()
+        payload["target_schema"] = _schema_metadata(schema, exposure)
     return payload
 
 
@@ -694,49 +833,83 @@ _DRY_RUN_ROWS = 200
 #: running DeepSeek-R1 / Qwen3). Its draft JSON is not the answer. An unclosed block
 #: (the cap cut it off) runs to the end.
 _THINK_RE = re.compile(r"<(think|thinking|reasoning)>.*?(?:</\1>|\Z)", re.DOTALL | re.IGNORECASE)
+#: Some chat templates open the block in the prompt, so the reply holds only its end.
+_THINK_END_RE = re.compile(r"\A.*</(?:think|thinking|reasoning)>", re.DOTALL | re.IGNORECASE)
 
 
-def _extract_json_object(text: str, *, close_unbalanced: bool = False) -> str:
-    """Return the first top-level ``{...}`` object using a bracket-depth scan.
+def _json_candidates(text: str, close_unbalanced: bool) -> Iterator[str | None]:
+    """Each top-level ``{...}`` in ``text``, in order; ``None`` for one that never closes.
+
+    A brace that no JSON object can start with (``{the data}``) is prose and is skipped.
+    """
+    start = 0
+    while (start := text.find("{", start)) >= 0:
+        if text[start + 1 :].lstrip()[:1] not in ('"', "}"):
+            start += 1
+            continue
+        stack: list[str] = []
+        in_str = False
+        escape = False
+        end = None
+        for i, ch in enumerate(text[start:], start=start):
+            if in_str:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]":
+                stack.pop()
+                if not stack:
+                    end = i + 1
+                    break
+        if end is None:
+            if close_unbalanced and not in_str:
+                logger.info("closed %d unbalanced bracket(s) at the end of the model's reply", len(stack))
+                yield text[start:].rstrip() + "".join(reversed(stack))
+            else:
+                yield None
+            return
+        yield text[start:end]
+        start = end
+
+
+def _extract_json_object(
+    text: str, *, close_unbalanced: bool = False, keys: Iterable[str] = ()
+) -> str:
+    """Return the first JSON object in ``text`` that has one of ``keys`` (any, if empty).
 
     A greedy ``\\{.*\\}`` regex can swallow trailing prose or pick the wrong blob
-    when the model wraps JSON in commentary that also contains braces. A
-    ``<think>`` block in the reply is skipped.
+    when the model wraps JSON in commentary that also contains braces, so objects are
+    found with a bracket-depth scan. A ``<think>`` block in the reply is skipped.
 
     ``close_unbalanced`` repairs one common model slip: a reply that ends, outside any
     string, with its last closing brackets missing (``{"a": {"b": 1}``). Callers pass it
     only for a reply the model finished on its own; a reply cut off by the output cap
     may end mid-value (``0.97`` -> ``0.9``) and is never completed.
     """
-    text = _THINK_RE.sub("", text)
-    start = text.find("{")
-    if start < 0:
-        raise LLMError("LLM response contained no JSON object.")
-    stack: list[str] = []
-    in_str = False
-    escape = False
-    for i, ch in enumerate(text[start:], start=start):
-        if in_str:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_str = False
+    text = _THINK_END_RE.sub("", _THINK_RE.sub("", text))
+    wanted = list(keys)
+    problem = "LLM response contained no JSON object."
+    for blob in _json_candidates(text, close_unbalanced):
+        if blob is None:
+            problem = "LLM response contained no complete JSON object."
+            break
+        try:
+            data = json.loads(blob)
+        except json.JSONDecodeError as exc:
+            problem = f"LLM returned invalid JSON: {exc}"
             continue
-        if ch == '"':
-            in_str = True
-        elif ch in "{[":
-            stack.append("}" if ch == "{" else "]")
-        elif ch in "}]":
-            if stack:
-                stack.pop()
-            if not stack:
-                return text[start : i + 1]
-    if close_unbalanced and stack and not in_str:
-        logger.info("closed %d unbalanced bracket(s) at the end of the model's reply", len(stack))
-        return text[start:].rstrip() + "".join(reversed(stack))
-    raise LLMError("LLM response contained no complete JSON object.")
+        if not wanted or any(key in data for key in wanted):
+            return blob
+        problem = f"LLM response held a JSON object, but none with {' / '.join(wanted[:4])}."
+    raise LLMError(problem)
 
 
 #: Finish reasons that mean the model ended its reply itself (OpenAI-style, Anthropic).
@@ -778,6 +951,58 @@ def _point_at_output_names(recipe: Recipe) -> None:
         recipe.meta["llm_renamed_refs"] = changed
 
 
+#: Parameters that say how a column's values are written. Everything else is a choice.
+_NOTATION = {
+    "parse_date": ("formats", "dayfirst", "yearfirst"),
+    "parse_number": ("decimal", "thousands", "symbols"),
+}
+_NOTATION_ROWS = 20_000
+
+
+def _use_detected_notation(recipe: Recipe, df: pd.DataFrame, issues: Issues) -> list[str]:
+    """Correct a model's date formats and number separators where they lose values.
+
+    The model sees patterns such as ``99/99/9999``, not which half goes above 12. The
+    detectors read the values, on this machine. Where the model's step parses fewer of
+    them than the detector's, the detector's notation is used. Returns what was changed.
+    """
+    from .ops import apply_column_op
+    from .types import Op
+
+    detected = {
+        (issue.column, op.name): op
+        for issue in issues if issue.proposal is not None
+        for op in issue.proposal.ops if op.name in _NOTATION
+    }
+    changed: list[str] = []
+    for col in recipe.columns:
+        for at, op in enumerate(col.ops):
+            known = detected.get((col.source, op.name))
+            if known is None or col.source not in df.columns:
+                continue
+            names = _NOTATION[op.name]
+            better = Op(op.name, {
+                **{k: v for k, v in op.params.items() if k not in names},
+                **{k: v for k, v in known.params.items() if k in names},
+            })
+            if better.params == op.params:
+                continue
+            sample = df[col.source].dropna().drop_duplicates().head(_NOTATION_ROWS)
+            try:
+                for earlier in col.ops[:at]:
+                    sample = apply_column_op(earlier, sample).series
+                kept, possible = (
+                    int(apply_column_op(step, sample).series.notna().sum()) for step in (op, better)
+                )
+            except Exception as exc:  # noqa: BLE001 - the dry run reports a step that cannot run
+                logger.debug("could not compare %s on a model-written plan: %s", op.name, exc)
+                continue
+            if possible > kept:
+                col.ops[at] = better
+                changed.append(f"{op.name} on {col.source}")
+    return changed
+
+
 def _finalize_llm_recipe(recipe: Recipe, *, mode: Mode) -> Recipe:
     """Canonicalise op order and strip ops an LLM plan may never contain.
 
@@ -805,17 +1030,67 @@ def _finalize_llm_recipe(recipe: Recipe, *, mode: Mode) -> Recipe:
     return recipe
 
 
+#: What a model may write in a recipe. How the file is read, which file the recipe was
+#: planned on and the run's own notes are facts CleanFrame records itself.
+_LLM_RECIPE_KEYS = frozenset({"version", "columns", "dedup", "frame_ops", "validate"})
+_PLAN_KEYS = ("columns", "dedup", "frame_ops", "validate")
+
+#: Parameter names models write for the ones the prompt lists. Only spellings with one
+#: possible meaning belong here: anything else drops the op.
+_PARAM_SLIPS: dict[str, dict[str, str]] = {
+    "round": {"digits": "decimals", "ndigits": "decimals", "places": "decimals"},
+    "replace": {"replacement": "repl", "with": "repl", "replace_with": "repl"},
+    "parse_date": {"format": "formats", "day_first": "dayfirst", "output_format": "output"},
+    "to_na": {"values": "tokens", "na_values": "tokens"},
+    "remove_symbols": {"chars": "symbols", "characters": "symbols"},
+    "cast": {"dtype": "to", "type": "to"},
+    "normalize_values": {"mapping": "map", "values": "map", "replacements": "map"},
+    "dedup": {"columns": "subset", "keys": "subset"},
+}
+
+
+def _read_param_slips(name: str, value: Any) -> Any:
+    """``value`` with the parameter names of :data:`_PARAM_SLIPS` corrected."""
+    slips = _PARAM_SLIPS.get(name)
+    if slips is None or not isinstance(value, dict):
+        return value
+    if name == "normalize_values" and not any(isinstance(v, dict) for v in value.values()):
+        return value  # the value map itself: its keys are data, not parameter names
+    out = dict(value)
+    for wrong, right in slips.items():
+        if wrong in out and right not in out:
+            out[right] = out.pop(wrong)
+    if name == "parse_date" and isinstance(out.get("formats"), str):
+        out["formats"] = [out["formats"]]
+    return out
+
+
+def _unknown_params(spec: Any, value: Any) -> list[str]:
+    """Parameters of a model-written op that the op does not have."""
+    if not isinstance(value, dict):
+        return []
+    if spec.free_form:
+        # A mapping of old to new values holds no nested value, unless it is spelled out.
+        nested = any(isinstance(v, (dict, list)) for v in value.values())
+        if not nested:
+            return []
+    elif not spec.known_params:
+        return []
+    return sorted(str(k) for k in value if str(k) not in spec.known_params)
+
+
 def _sanitize_llm_recipe(data: Any) -> list[str]:
-    """Drop model-written steps a recipe cannot load, returning what was dropped.
+    """Drop what a model may not write or a recipe cannot load; return what was dropped.
 
     A hand-written recipe fails loud on a misspelled parameter — that is the point.
-    Model output is different: one stray parameter would throw away an otherwise
-    good plan, so the bad step is removed and reported instead. The result still
-    goes through :meth:`Recipe.from_dict`, so nothing unvalidated reaches the data.
+    Model output is different: one bad step would throw away an otherwise good plan, so
+    the step is removed and reported instead. It is removed whole: without the parameter
+    it would run on defaults the model did not ask for. The result still goes through
+    :meth:`Recipe.from_dict`, so nothing unvalidated reaches the data.
     """
     from .errors import CleanFrameError
     from .ops import OP_REGISTRY, normalize_op
-    from .recipe import _fuse_scalar_arguments
+    from .recipe import _COLUMN_RESERVED, _KNOWN_CODES, ValidationRule, _fuse_scalar_arguments
 
     dropped: list[str] = []
     if not isinstance(data, dict):
@@ -840,11 +1115,11 @@ def _sanitize_llm_recipe(data: Any) -> list[str]:
         if spec is None or spec.scope != scope:
             dropped.append(f"{where}: unusable op {name!r}")
             return None
-        if isinstance(value, dict) and not spec.free_form and spec.known_params:
-            unknown = sorted(str(k) for k in value if str(k) not in spec.known_params)
-            if unknown:
-                value = {k: v for k, v in value.items() if str(k) not in unknown}
-                dropped.append(f"{where}: {name} parameter(s) {unknown}")
+        value = _read_param_slips(str(name), value)
+        unknown = _unknown_params(spec, value)
+        if unknown:
+            dropped.append(f"{where}: {name} (unknown parameter(s) {unknown})")
+            return None
         try:
             normalize_op(str(name), value)
         except CleanFrameError as exc:
@@ -852,37 +1127,68 @@ def _sanitize_llm_recipe(data: Any) -> list[str]:
             return None
         return name if value is None or value == {} else {name: value}
 
+    def clean_entries(raw: Any, where: str, scope: str) -> list[Any]:
+        if isinstance(raw, (str, dict)):
+            raw = [raw]
+        if not isinstance(raw, (list, tuple)):
+            if raw is not None:
+                dropped.append(f"{where}: unrecognised ops {raw!r}")
+            return []
+        entries = (clean_entry(e, where, scope) for e in _fuse_scalar_arguments(list(raw)))
+        return [entry for entry in entries if entry is not None]
+
+    # Whole-table ops may be top-level keys, as the prompt shows with "dedup".
+    frame_ops = clean_entries(data.pop("frame_ops", None), "frame_ops", "frame")
+    for key in list(data):
+        spec = OP_REGISTRY.get(key)
+        if spec is not None and spec.scope == "frame":
+            value = data.pop(key)
+            if value is None or value is False:
+                continue
+            entry = clean_entry({key: None if value is True else value}, "whole table", "frame")
+            if entry is not None:
+                frame_ops.insert(0 if key == "dedup" else len(frame_ops), entry)
+        elif key not in _LLM_RECIPE_KEYS:
+            del data[key]
+            dropped.append(f"top-level key {key!r}: not a model's to write")
+    if frame_ops:
+        data["frame_ops"] = frame_ops
+
+    def clean_column(column: Any, spec: dict) -> None:
+        where = f"column {column!r}"
+        rename = spec.get("rename_to")
+        if rename is not None and (not isinstance(rename, str) or not rename.strip()):
+            dropped.append(f"{where}: rename_to {rename!r}")
+            spec.pop("rename_to")
+        currency = spec.get("currency")
+        if currency is not None and (
+            not isinstance(currency, str) or currency.upper() not in _KNOWN_CODES
+        ):
+            dropped.append(f"{where}: currency {currency!r}")
+            spec.pop("currency")
+        ops = clean_entries(spec.pop("ops", None), where, "column")
+        for key in [k for k in spec if k not in _COLUMN_RESERVED]:
+            entry = clean_entry({key: spec.pop(key)}, where, "column")
+            if entry is not None:
+                ops.append(entry)
+        if ops:
+            spec["ops"] = ops
+
     columns = data.get("columns")
     if isinstance(columns, dict):
         for column, spec in list(columns.items()):
-            if not isinstance(spec, dict):
-                continue
-            rename = spec.get("rename_to")
-            if rename is not None and (not isinstance(rename, str) or not rename.strip()):
-                dropped.append(f"column {column!r}: rename_to {rename!r}")
-                spec.pop("rename_to")
-            raw_ops = spec.get("ops")
-            if isinstance(raw_ops, (list, tuple)):
-                kept = [
-                    cleaned
-                    for entry in _fuse_scalar_arguments(list(raw_ops))
-                    if (cleaned := clean_entry(entry, f"column {column!r}", "column"))
-                    is not None
-                ]
-                spec["ops"] = kept
-
-    raw_frame_ops = data.get("frame_ops")
-    if isinstance(raw_frame_ops, (list, tuple)):
-        data["frame_ops"] = [
-            cleaned
-            for entry in _fuse_scalar_arguments(list(raw_frame_ops))
-            if (cleaned := clean_entry(entry, "frame_ops", "frame")) is not None
-        ]
+            if isinstance(spec, dict):
+                clean_column(column, spec)
+            elif spec is not None:
+                dropped.append(f"column {column!r}: unrecognised plan {spec!r}")
+                del columns[column]
+    elif isinstance(columns, list):
+        for spec in columns:
+            if isinstance(spec, dict):
+                clean_column(spec.get("source") or spec.get("name"), spec)
 
     rules = data.get("validate")
     if isinstance(rules, (list, tuple)):
-        from .recipe import ValidationRule
-
         kept_rules = []
         for rule in rules:
             try:
@@ -894,6 +1200,24 @@ def _sanitize_llm_recipe(data: Any) -> list[str]:
         data["validate"] = kept_rules
 
     return dropped
+
+
+def _load_reply(blob: str, dropped: list[str]) -> Any:
+    """``json.loads`` that does not let a repeated key silently replace the first one."""
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in items:
+            first = out.get(key)
+            if key in out and value != first:
+                if isinstance(first, dict) and isinstance(value, dict) and not set(first) & set(value):
+                    value = {**first, **value}
+                else:
+                    dropped.append(f"key {key!r}: written twice, the last one was kept")
+            out[key] = value
+        return out
+
+    return json.loads(blob, object_pairs_hook=pairs)
 
 
 def parse_recipe_json(text: str, *, close_unbalanced: bool = False) -> Recipe:
@@ -909,12 +1233,10 @@ def parse_recipe_json(text: str, *, close_unbalanced: bool = False) -> Recipe:
     if text.startswith("```"):
         text = text.strip("`")
         text = text[text.find("{") :] if "{" in text else text
-    blob = _extract_json_object(text, close_unbalanced=close_unbalanced)
-    try:
-        data = json.loads(blob)
-    except json.JSONDecodeError as exc:
-        raise LLMError(f"LLM returned invalid JSON: {exc}") from exc
-    dropped = _sanitize_llm_recipe(data)
+    blob = _extract_json_object(text, close_unbalanced=close_unbalanced, keys=_PLAN_KEYS)
+    dropped: list[str] = []
+    data = _load_reply(blob, dropped)
+    dropped += _sanitize_llm_recipe(data)
     try:
         recipe = Recipe.from_dict(data)
     except LLMError:
@@ -926,6 +1248,76 @@ def parse_recipe_json(text: str, *, close_unbalanced: bool = False) -> Recipe:
     if dropped:
         recipe.meta["llm_dropped"] = dropped
     return recipe
+
+
+# ---------------------------------------------------------------------------
+# Token budget
+# ---------------------------------------------------------------------------
+class _PromptOverBudget(BudgetExceeded, RequestNotSent):
+    """The budget cannot hold the next request, so it was not made."""
+
+
+class TokenBudget:
+    """One ``max_tokens_budget`` shared by every model call of a run.
+
+    A run may ask for a recipe, or for several batches of decisions, for each sheet of a
+    workbook; all of them draw on the same limit, and so does a reply that was useless.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.spent = 0
+
+    @classmethod
+    def of(cls, value: int | TokenBudget | None) -> TokenBudget | None:
+        return value if value is None or isinstance(value, TokenBudget) else cls(value)
+
+    def cap(self, prompt: str, max_tokens: int, *, minimum: int) -> int:
+        """The output cap left for ``prompt``, or raise when it is below ``minimum``."""
+        size = _estimate_tokens(prompt)
+        room = self.limit - self.spent - size
+        if room < minimum:
+            used = f" ({self.spent} already used)" if self.spent else ""
+            raise _PromptOverBudget(
+                f"The prompt alone is about {size} tokens, which leaves {max(room, 0)} of "
+                f"max_tokens_budget={self.limit}{used} for the answer "
+                f"(at least {minimum} are needed)."
+            )
+        return min(max_tokens, room)
+
+    def charge(self, reply: Any, prompt: str) -> None:
+        """Count a reply, and raise :class:`BudgetExceeded` when it passed the limit.
+
+        A provider that reports no usage is charged the estimate.
+        """
+        tokens = int(getattr(reply, "input_tokens", 0) or 0) + int(getattr(reply, "output_tokens", 0) or 0)
+        self.spent += tokens or _estimate_tokens(prompt + str(getattr(reply, "text", "") or ""))
+        if self.spent > self.limit:
+            over = BudgetExceeded(f"Used {self.spent} tokens, over max_tokens_budget={self.limit}.")
+            over.usage = reply
+            raise over
+
+    def charge_unanswered(self, prompt: str) -> None:
+        """Count a prompt whose call failed after it may have been billed."""
+        self.spent += _estimate_tokens(prompt)
+
+
+def complete_within(
+    client: LLMClient, system: str, user: str, *, max_tokens: int, budget: TokenBudget | None
+) -> tuple[LLMResponse, int]:
+    """``client.complete`` under ``budget``; returns the reply and the output cap it had."""
+    if budget is None:
+        return client.complete(system, user, max_tokens=max_tokens), max_tokens
+    cap = budget.cap(system + user, max_tokens, minimum=_MIN_ANSWER_TOKENS)
+    try:
+        response = client.complete(system, user, max_tokens=cap)
+    except RequestNotSent:
+        raise
+    except Exception:
+        budget.charge_unanswered(system + user)
+        raise
+    budget.charge(response, system + user)
+    return response, cap
 
 
 # ---------------------------------------------------------------------------
@@ -943,7 +1335,7 @@ class LLMPlanner:
         client: LLMClient,
         *,
         exposure: LLMExposure | str = LLMExposure.METADATA,
-        max_tokens_budget: int | None = None,
+        max_tokens_budget: int | TokenBudget | None = None,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         fallback: Any | None = "rules",
     ) -> None:
@@ -1006,8 +1398,7 @@ class LLMPlanner:
             recipe.meta["llm_fallback"] = str(exc)
             return recipe
 
-        if recipe.source_fingerprint is None:
-            recipe.source_fingerprint = fingerprint_dataframe(df)
+        recipe.source_fingerprint = fingerprint_dataframe(df)
         recipe.stamp_meta(
             generated_by=f"llm:{self.client.model}",
             mode=mode.value,
@@ -1016,37 +1407,34 @@ class LLMPlanner:
         return recipe
 
     def _plan_via_llm(self, df, profile, issues, schema, *, mode: Mode) -> Recipe:
+        refuse_headerless(profile, self.exposure)
         metadata = build_metadata(df, profile, issues, schema, self.exposure)
         system, user = build_prompt(metadata)
-        cap = self.max_output_tokens
-        if self.max_tokens_budget is not None:
-            # The answer may use whatever the prompt leaves of the budget, so a
-            # generous default cap never turns a sensible budget into a refusal.
-            prompt = _estimate_tokens(system) + _estimate_tokens(user)
-            room = self.max_tokens_budget - prompt
-            if room < _MIN_ANSWER_TOKENS:
-                raise BudgetExceeded(
-                    f"The prompt alone is about {prompt} tokens, which leaves {max(room, 0)} of "
-                    f"max_tokens_budget={self.max_tokens_budget} for the answer "
-                    f"(at least {_MIN_ANSWER_TOKENS} are needed)."
+        # The answer may use whatever the prompt leaves of the budget, so a generous
+        # default cap never turns a sensible budget into a refusal.
+        disclose = self.exposure is LLMExposure.SAMPLE
+        try:
+            response, cap = complete_within(
+                self.client, system, user, max_tokens=self.max_output_tokens,
+                budget=TokenBudget.of(self.max_tokens_budget),
+            )
+        except RequestNotSent:
+            disclose = False
+            raise
+        finally:
+            # Also when the call failed: the values had left the machine by then.
+            if disclose:
+                sent = [c["name"] for c in metadata["columns"] if c.get("example_values")]
+                warnings.warn(
+                    "CleanFrame: llm_exposure='sample' sends example cell values off this "
+                    "machine (short text/category values verbatim; emails, phone numbers of ten "
+                    "digits or more and long strings are redacted). Columns with values sent: "
+                    f"{', '.join(sent) or 'none'}.",
+                    CleanFrameWarning,
+                    stacklevel=2,
                 )
-            cap = min(cap, room)
-        response = self.client.complete(system, user, max_tokens=cap)
-        self.last_response = response  # noqa: RUF100
-        if self.max_tokens_budget is not None and response.total_tokens > self.max_tokens_budget:
-            raise BudgetExceeded(
-                f"Used {response.total_tokens} tokens, over max_tokens_budget={self.max_tokens_budget}."
-            )
+        self.last_response = response
         check_answer(response, cap)
-        if self.exposure is LLMExposure.SAMPLE:
-            sent = [c["name"] for c in metadata["columns"] if c.get("example_values")]
-            warnings.warn(
-                "CleanFrame: llm_exposure='sample' sends example cell values off this "
-                "machine (short text/category values verbatim; emails, phones and long "
-                f"strings are redacted). Columns with values sent: {', '.join(sent) or 'none'}.",
-                CleanFrameWarning,
-                stacklevel=2,
-            )
         try:
             parsed = parse_recipe_json(
                 response.text, close_unbalanced=finished_on_its_own(response)
@@ -1061,6 +1449,25 @@ class LLMPlanner:
         recipe = _finalize_llm_recipe(parsed, mode=mode)
         from .planner import RulesPlanner, bind_currency_columns
 
+        fixable = sum(1 for issue in issues if issue.has_fix)
+        planned = any(c.ops or c.rename_to for c in recipe.columns)
+        if fixable and not (planned or recipe.frame_ops or recipe.validations):
+            warnings.warn(
+                f"CleanFrame: the model proposed no changes, although {fixable} issue(s) with a "
+                "known fix were detected. Check the plan, or plan without llm=.",
+                CleanFrameWarning,
+                stacklevel=2,
+            )
+        corrected = _use_detected_notation(recipe, df, issues)
+        if corrected:
+            recipe.meta["llm_corrected"] = corrected
+            warnings.warn(
+                "CleanFrame: the model's plan would have lost values it cannot see, so these "
+                f"steps now read them as the file writes them: {'; '.join(corrected)}. "
+                "See recipe.meta['llm_corrected'].",
+                CleanFrameWarning,
+                stacklevel=2,
+            )
         if schema is not None:
             RulesPlanner().enforce_target_schema(recipe, df, profile, issues, schema, mode)
         bind_currency_columns(recipe, issues)
@@ -1126,6 +1533,7 @@ __all__ = [
     "LLMClient",
     "LLMResponse",
     "LLMPlanner",
+    "TokenBudget",
     "AnthropicClient",
     "OpenAIClient",
     "ProviderSpec",
