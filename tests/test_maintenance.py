@@ -337,9 +337,9 @@ def test_a_recipe_written_by_the_0_8_1_release_replays_to_the_same_bytes(tmp_pat
     result = cf.apply_recipe(source, recipe)
     cf.write_frame(result.dataframe, tmp_path / "whole.csv")
     cf.write_frame(result.quarantine, tmp_path / "held.csv")
-    expected = _lines(old / "orders.clean.csv")
+    expected = _lines(old / "expected_rows.csv")
     assert _lines(tmp_path / "whole.csv") == expected
-    assert _lines(tmp_path / "held.csv") == _lines(old / "orders.quarantine.csv")
+    assert _lines(tmp_path / "held.csv") == _lines(old / "expected_held.csv")
     assert not result.drift.findings and result.drift.null_increase is None
     assert cf.Recipe.load(recipe).to_yaml() == cf.Recipe.from_yaml(cf.Recipe.load(recipe).to_yaml()).to_yaml()
 
