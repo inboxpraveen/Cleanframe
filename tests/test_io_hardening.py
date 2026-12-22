@@ -200,13 +200,18 @@ def test_other_float_columns_keep_their_type(tmp_path, text):
     assert whole == streamed
 
 
-def test_whole_numbers_beyond_64_bits_stay_text(tmp_path):
+def test_whole_numbers_beyond_64_bits_are_exact_or_refused(tmp_path):
     src = tmp_path / "x.csv"
     src.write_text(f"v,n\n{BIG},0\n,0\n{2**70},0\n", encoding="utf-8")
-    assert read_frame(src)["v"].dropna().tolist() == [str(BIG), str(2**70)]
+    # Text before pandas 3, Python integers since: a chunked read cannot tell the latter.
+    assert [str(v) for v in read_frame(src)["v"].dropna()] == [str(BIG), str(2**70)]
     for chunksize in (1, 2):
-        whole, streamed = both(src, recipe(), tmp_path, chunksize=chunksize)
-        assert whole == streamed
+        try:
+            whole, streamed = both(src, recipe(), tmp_path, chunksize=chunksize)
+        except CleanFrameError as exc:
+            assert "text=True" in str(exc)
+        else:
+            assert whole == streamed
 
 
 def test_diff_reports_a_rounded_id():
