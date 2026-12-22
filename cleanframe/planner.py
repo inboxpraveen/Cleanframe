@@ -168,10 +168,11 @@ class RulesPlanner:
         renames = self._resolve_renames(df, rename_candidates, rename_columns)
         self._apply_schema_casts(df, schema, column_ops, renames)
 
+        taken = {str(c) for c in df.columns} | set(renames.values())
         columns: list[ColumnRecipe] = []
         for col in df.columns:
             col = str(col)
-            ops = _finalize_ops(column_ops.get(col, []))
+            ops = _reserve_emitted(_finalize_ops(column_ops.get(col, [])), taken)
             rename_to = renames.get(col)
             if ops or rename_to:
                 columns.append(ColumnRecipe(source=col, rename_to=rename_to, ops=ops))
@@ -404,7 +405,33 @@ def bind_currency_columns(recipe: Recipe, issues: Issues) -> None:
             if len(codes) == 1:
                 col.currency = codes[0]
             elif not any(op.name == "extract_currency" for op in col.ops):
-                col.ops.insert(0, Op("extract_currency", {"to": f"{snake_case(col.source)}_currency"}))
+                taken = {c.source for c in recipe.columns} | {c.rename_to or "" for c in recipe.columns}
+                taken |= set((recipe.source_fingerprint or {}).get("columns", [])) | {
+                    str(op.params["to"]) for c in recipe.columns for op in c.ops
+                    if op.name == "extract_currency" and op.params.get("to")
+                }
+                name = f"{snake_case(col.source) or col.source}_currency"
+                col.ops[:0] = _reserve_emitted([Op("extract_currency", {"to": name})], taken)
+
+
+_EMIT_PARAMS = {"extract_currency": "to", "normalize_unit": "emit_unit_column"}
+
+
+def _reserve_emitted(ops: list[Op], taken: set[str]) -> list[Op]:
+    """Give every column an op *creates* a name no other column has (updates ``taken``)."""
+    out: list[Op] = []
+    for op in ops:
+        param = _EMIT_PARAMS.get(op.name)
+        name = op.params.get(param) if param else None
+        if param and name:
+            free, suffix = name, 2
+            while free in taken:
+                free, suffix = f"{name}_{suffix}", suffix + 1
+            taken.add(free)
+            if free != name:
+                op = Op(op.name, {**op.params, param: free})
+        out.append(op)
+    return out
 
 
 def _dedup_ops(ops: list[Op]) -> list[Op]:

@@ -21,6 +21,7 @@ _KEY_HINTS = ("email", "id", "uuid", "guid")
 _NAME_HINTS = ("name", "customer", "client", "company", "vendor", "title")
 _FUZZY_THRESHOLD = 0.88
 _FUZZY_MAX_ROWS = 200  # pairwise cost; bound for determinism + speed
+_FUZZY_MAX_CHARS = 100  # names and titles; comparing free text costs its length squared
 
 
 def _key_columns(ctx: DetectorContext) -> list[str]:
@@ -54,22 +55,32 @@ def _fuzzy_pairs(df: pd.DataFrame, column: str) -> list[dict]:
     values = [
         (pos, str(v).strip())
         for pos, (_idx, v) in enumerate(work[column].items())
-        if pd.notna(v)
+        if _is_present(v) and len(str(v)) <= _FUZZY_MAX_CHARS
     ]
+    folded = [a.casefold() for _, a in values]
+    keys = [normalize_key(a) for _, a in values]
     pairs: list[dict] = []
     for i in range(len(values)):
         idx_i, a = values[i]
         if not a:
             continue
-        na = normalize_key(a)
+        matcher = SequenceMatcher(None, "", "")
+        cost = len(folded[i])
         for j in range(i + 1, len(values)):
             idx_j, b = values[j]
             if not b or a == b:
                 continue
             # Skip exact-normalized matches — those are category/casing, not fuzzy.
-            if na == normalize_key(b):
+            if keys[i] == keys[j]:
                 continue
-            score = SequenceMatcher(None, a.casefold(), b.casefold()).ratio()
+            # 2 * shorter / total is the highest ratio two lengths allow.
+            shorter, total = min(cost, len(folded[j])), cost + len(folded[j])
+            if 2 * shorter < _FUZZY_THRESHOLD * total:
+                continue
+            matcher.set_seqs(folded[i], folded[j])
+            if matcher.quick_ratio() < _FUZZY_THRESHOLD:
+                continue
+            score = matcher.ratio()
             if score >= _FUZZY_THRESHOLD:
                 pairs.append(
                     {
@@ -81,6 +92,13 @@ def _fuzzy_pairs(df: pd.DataFrame, column: str) -> list[dict]:
                 )
     pairs.sort(key=lambda p: (-p["score"], p["rows"][0], p["rows"][1]))
     return pairs
+
+
+def _is_present(value: object) -> bool:
+    try:
+        return bool(pd.notna(value))
+    except ValueError:  # a list cell
+        return False
 
 
 @detector("dedup", scope="frame", priority=80)
@@ -106,7 +124,7 @@ def detect_duplicates(df: pd.DataFrame, ctx: DetectorContext) -> Issues:
     elif exact:
         issues.add(
             "duplicate_rows",
-            f"{exact} exact duplicate row(s)",
+            f"{exact} exact duplicate row(s); rows that become identical once cleaned are dropped too",
             severity=Severity.WARNING,
             confidence=1.0,
             evidence={"count": exact},

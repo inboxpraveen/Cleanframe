@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import unicodedata
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -141,15 +142,31 @@ def canonicalize_dtype(dtype: Any) -> str:
 
 
 def snake_case(name: str) -> str:
-    """``"Customer Name"`` / ``"CustomerName"`` / ``"Amt (INR)"`` -> ``customer_name`` / ``amt_inr``."""
+    """``"Customer Name"`` / ``"CustomerName"`` / ``"Amt (INR)"`` -> ``customer_name`` / ``amt_inr``.
+
+    Letters of every script are kept: ``"Größe"`` -> ``größe``.
+    """
     text = _CAMEL_RE.sub("_", str(name))
-    text = _NON_ALNUM_RE.sub("_", text)
+    if text.isascii():
+        text = _NON_ALNUM_RE.sub("_", text)
+    else:
+        text = "".join(c if _is_word_char(c) else " " for c in unicodedata.normalize("NFC", text))
+        text = "_".join(text.split())
     return text.strip("_").lower()
+
+
+def _is_word_char(c: str) -> bool:
+    """A letter, a digit, or a mark that belongs to one (Devanagari vowel signs, accents)."""
+    return c.isalnum() or unicodedata.category(c)[0] == "M"
 
 
 def normalize_key(value: str) -> str:
     """Aggressive normalisation for equality-style comparison (case/space/punct-insensitive)."""
-    return _NON_ALNUM_RE.sub("", str(value)).casefold()
+    text = str(value)
+    if text.isascii():
+        return _NON_ALNUM_RE.sub("", text).casefold()
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(c for c in text if _is_word_char(c))
 
 
 def token_set(name: str) -> set[str]:
@@ -165,9 +182,8 @@ def similarity(a: str, b: str) -> float:
     """
     sa, sb = snake_case(a), snake_case(b)
     if not sa and not sb:
-        # Neither has an ASCII letter or digit (``दिल्ली``, ``名前``, ``?``): compare the
-        # text itself. Calling every such pair identical made different non-Latin names
-        # a perfect match.
+        # Neither has a letter or digit (``?``, ``#``): compare the text itself, or every
+        # such pair would be a perfect match.
         ca, cb = str(a).strip().casefold(), str(b).strip().casefold()
         if ca == cb:
             return 1.0
@@ -199,15 +215,20 @@ def best_match(target: str, candidates: list[str]) -> tuple[str | None, float]:
 
 
 def looks_like_code_values(values: Any) -> bool:
-    """True when the values are short all-caps codes, where ``NA`` is Namibia.
+    """True when nearly all values are short codes, where ``NA`` is data.
 
-    Used to decide whether a null-looking token is really a null: in a country or
-    currency column it is data, and turning it into NaN is a silent loss.
+    ``NA`` is Namibia among country codes, North America next to ``EMEA`` and ``APAC``, and
+    ``Na`` is sodium. Used to decide whether a null-looking token is really a null: turning
+    a code into NaN is a silent loss.
     """
     tokens = [v.strip() for v in values if isinstance(v, str) and v.strip()]
     if len(tokens) < 3:
         return False
-    return all(len(t) <= 3 and t.isalpha() and t.isupper() for t in tokens)
+    codes = sum(
+        t.isalpha() and ((len(t) <= 5 and t.isupper()) or (len(t) <= 2 and t.istitle()))
+        for t in tokens
+    )
+    return codes >= 0.9 * len(tokens)
 
 
 def sample_non_null(series: pd.Series, cap: int = DETECTOR_SAMPLE_CAP) -> list[Any]:

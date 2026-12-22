@@ -15,7 +15,7 @@ import re
 
 import pandas as pd
 
-from .._util import sample_non_null
+from .._util import sample_non_null, token_set
 from ..issues import Issues, _cap_examples
 from ..profile import COMMON_DATE_FORMATS, _looks_date
 from ..types import Op, Severity
@@ -123,12 +123,19 @@ def detect_dates(series: pd.Series, ctx: DetectorContext) -> Issues:
     if pd.api.types.is_datetime64_any_dtype(series.dtype):
         return issues
 
-    values = [v if isinstance(v, str) else str(v) for v in sample_non_null(series)]
+    # Trimmed: whitespace ops run before parse_date in every recipe.
+    values = [str(v).strip() for v in sample_non_null(series)]
     dayfirst_opt = ctx.option("dayfirst")
     if dayfirst_opt is None:
         # Derive day/month order from the data when the user hasn't pinned it, so
         # the greedy cover uses one consistent slash format for the whole column.
-        dayfirst_opt = _infer_direction(values)
+        # Every distinct value counts: a file sorted by date can show days above 12 only
+        # after the sample ends.
+        seen = values if cp.count <= len(values) else [str(v) for v in series.dropna().unique()]
+        dayfirst_opt = _infer_direction(seen)
+        proven = dayfirst_opt is not None
+    else:
+        proven = False
     formats, unparsed = _infer_formats(values, dayfirst_opt)
     if not formats:
         # Looked like dates to the profiler but nothing parses cleanly.
@@ -141,12 +148,23 @@ def detect_dates(series: pd.Series, ctx: DetectorContext) -> Issues:
         )
         return issues
 
+    if any("%y" in f for f in formats) and _birth_century_unknown(ctx.column or "", values):
+        issues.add(
+            "ambiguous_century",
+            "Birth dates with two-digit years: 65 is read as 2065. Not guessed: write the "
+            "century out before parsing, or add a parse_date op if that is what you want.",
+            severity=Severity.WARNING,
+            confidence=0.9,
+            evidence={"formats_found": formats, "examples": _cap_examples(values)},
+        )
+        return issues
+
     already_iso = formats == ["%Y-%m-%d"] and unparsed == 0
     if already_iso:
         return issues
 
     dayfirst = formats[0] in _DAYFIRST_FORMATS
-    ambiguous = _is_ambiguous(values)
+    ambiguous = not proven and _is_ambiguous(values)
     kind = "mixed_date_formats" if len(formats) > 1 else "nonstandard_date_format"
     sev = Severity.WARNING if (len(formats) > 1 or unparsed) else Severity.INFO
     # Preserve time-of-day if any inferred format carries one (don't truncate to date).
@@ -177,6 +195,18 @@ def detect_dates(series: pd.Series, ctx: DetectorContext) -> Issues:
         ops=[Op("parse_date", {"formats": formats, "dayfirst": dayfirst, "output": output})],
     )
     return issues
+
+
+_BIRTH_WORDS = frozenset({"dob", "birth", "birthday", "birthdate", "born", "dateofbirth"})
+_SHORT_YEAR_RE = re.compile(r"[\s/.,-](\d{2})$")
+
+
+def _birth_century_unknown(column: str, values: list[str]) -> bool:
+    """A birth date whose two-digit year strptime would place in 2030-2068."""
+    if not token_set(column) & _BIRTH_WORDS:
+        return False
+    years = (m.group(1) for v in values if (m := _SHORT_YEAR_RE.search(v)))
+    return any(30 <= int(y) <= 68 for y in years)
 
 
 def _is_ambiguous(values: list[str]) -> bool:

@@ -41,8 +41,11 @@ def map_exact(mapping, v):
     A recipe key written as ``1`` (YAML reads a plain key as text) must still find the
     cell ``1.0`` that a NaN in an integer column turned into a float.
     """
-    if v in mapping:
-        return mapping[v]
+    try:
+        if v in mapping:
+            return mapping[v]
+    except TypeError:  # an unhashable cell (a list, a dict) is never a mapping key
+        return v
     key = str(v)
     if key in mapping:
         return mapping[key]

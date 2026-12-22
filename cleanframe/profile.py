@@ -19,6 +19,8 @@ from typing import Any
 
 import pandas as pd
 
+from ._phoneparse import _PHONE_EXT_RE
+from ._util import token_set
 from .ops import COMMON_DATE_FORMATS, CURRENCY_SYMBOLS, parse_unit_scalar
 
 PATTERN_SAMPLE_CAP = 5000
@@ -124,6 +126,34 @@ def _name_hint(column_name: str, kind: str) -> bool:
     return any(h in low for h in _NAME_HINTS.get(kind, ()))
 
 
+#: Whole words of a column name. ``can|cell|ed``, ``ho|tel`` and ``mail`` in ``mailing``
+#: contain a hint without being one, so contact columns are recognised by word.
+_CONTACT_WORDS = {
+    "email": frozenset({"email", "emails", "mail", "e_mail"}),
+    "phone": frozenset(
+        {"phone", "phones", "mobile", "mobiles", "tel", "telephone", "cell", "cellphone",
+         "whatsapp", "contact", "fax", "msisdn"}
+    ),
+}
+_CONTACT_SUFFIXES = {"email": ("email",), "phone": ("phone", "mobile", "whatsapp")}
+
+
+def contact_hint(column_name: str, kind: str) -> bool:
+    """Does the column *name* say email / phone, as a word or at the end of a joined one?"""
+    words = token_set(str(column_name))
+    return bool(words & _CONTACT_WORDS[kind]) or any(
+        w.endswith(_CONTACT_SUFFIXES[kind]) for w in words
+    )
+
+
+_DATE_WORDS = frozenset(
+    {"date", "dates", "dob", "doj", "day", "on", "at", "when", "time", "timestamp", "due", "birth",
+     "birthday", "born", "month", "period", "expiry", "expires", "expiration", "start", "end",
+     "from", "until", "till", "created", "updated", "modified", "signup", "joined", "issued",
+     "received", "shipped", "delivered", "paid", "datum", "fecha"}
+)
+
+
 def _frac(matches: int, total: int) -> float:
     return matches / total if total else 0.0
 
@@ -166,9 +196,35 @@ def _looks_unit(value: str) -> bool:
     return parse_unit_scalar(value) is not None
 
 
+#: ``5M`` is five million, ``4G`` a network and ``10L`` ten lakh as often as metres, grams
+#: and litres.
+_AMBIGUOUS_UNIT_RE = re.compile(r"\d\s*[MGLT]\s*$")
+
+
+def units_are_evident(name: str, values: list[str]) -> bool:
+    """Does the column name, or one spelled-out unit, say that these are measurements?"""
+    return _name_hint(name, "unit") or any(
+        _looks_unit(v) and not _AMBIGUOUS_UNIT_RE.search(v) for v in values
+    )
+
+
+#: ``1.10.24`` and ``01-02-03``: a date, a software version or a part number.
+_SHORT_DOTTED_DATE_RE = re.compile(r"^\s*\d{1,2}([.-])\d{1,2}\1\d{2}\s*$")
+
+
+_LETTER_RE = re.compile(r"[^\W\d_]")
+#: Accounting negatives, grouped amounts and signed decimals: ``(1,200.00)``, ``+40.7128``.
+_SIGNED_AMOUNT_RE = re.compile(
+    r"^(?:\([+-]?[\d,]*\d(?:\.\d+)?\)|[+-]?\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|[+-]?\d*\.\d+)$"
+)
+
+
 def _looks_phone(value: str) -> bool:
     if len(value) > _MAX_PATTERN_VALUE_LEN or _TIMESTAMPISH_RE.search(value):
         return False
+    value = _PHONE_EXT_RE.sub("", value)
+    if _LETTER_RE.search(value) or _SIGNED_AMOUNT_RE.match(value.strip()):
+        return False  # "HX-1001234" is a code; "(1,200,000.00)" and "+40.712776" are numbers
     digits = re.sub(r"\D", "", value)
     if not (7 <= len(digits) <= 15):
         return False
@@ -245,7 +301,12 @@ def _infer_semantic_type(
     frac_currency = _wfrac(_looks_currency)
     frac_unit = _wfrac(_looks_unit)
     frac_phone = _wfrac(_looks_phone)
-    frac_date = sum(vcounts[v] for v in _matching_dates(distinct)) / total
+    dates = _matching_dates(distinct)
+    if not (token_set(name) & _DATE_WORDS or _name_hint(name, "date")) and all(
+        _SHORT_DOTTED_DATE_RE.match(v) for v in dates
+    ):
+        dates = []
+    frac_date = sum(vcounts[v] for v in dates) / total
     frac_dial_prefix = _wfrac(lambda v: v.strip().startswith(("+", "(")))
     numeric_distinct = [v for v in distinct if _is_strict_numeric(v)]
     frac_numeric = sum(vcounts[v] for v in numeric_distinct) / total
@@ -264,17 +325,19 @@ def _infer_semantic_type(
     # or date column also "parses as a number" once symbols are stripped.
     if frac_bool >= 0.9:
         return "boolean", frac_bool, signals
-    if frac_email >= 0.8 or (frac_email >= 0.5 and _name_hint(name, "email")):
-        return "email", max(frac_email, 0.8 if _name_hint(name, "email") else frac_email), signals
+    if frac_email >= 0.8 or (frac_email >= 0.5 and contact_hint(name, "email")):
+        return "email", max(frac_email, 0.8 if contact_hint(name, "email") else frac_email), signals
     if frac_url >= 0.8:
         return "url", frac_url, signals
     if frac_currency >= 0.6:
         return "currency", frac_currency, signals
-    if frac_unit >= 0.6 or (frac_unit >= 0.4 and _name_hint(name, "unit")):
+    if (frac_unit >= 0.6 and units_are_evident(name, distinct)) or (
+        frac_unit >= 0.4 and _name_hint(name, "unit")
+    ):
         return "unit", max(frac_unit, 0.8 if _name_hint(name, "unit") else frac_unit), signals
     if frac_date >= 0.8 or (frac_date >= 0.5 and _name_hint(name, "date")):
         return "date", max(frac_date, 0.8 if _name_hint(name, "date") else frac_date), signals
-    if _name_hint(name, "phone"):
+    if contact_hint(name, "phone"):
         if frac_phone >= 0.5:
             return "phone", max(frac_phone, 0.8), signals
     elif frac_phone >= 0.8 and frac_dial_prefix >= 0.5:
@@ -295,7 +358,7 @@ def _value_counts_stable(series: pd.Series, top: int = 10) -> list[tuple[Any, in
 
     try:
         vc = series.dropna().value_counts()
-    except TypeError:  # unhashable cells (lists/dicts) have no value counts
+    except (TypeError, NotImplementedError):  # unhashable cells (lists/dicts) have no value counts
         return []
     # Deterministic tie-break: count desc, then string of value asc. heapq.nsmallest
     # is sorted(...)[:top] without materialising/sorting every unique value, which
@@ -312,20 +375,20 @@ def profile_column(series: pd.Series, name: str | None = None) -> ColumnProfile:
     non_null = series.dropna()
     try:
         unique_count = int(non_null.nunique())
-    except TypeError:  # unhashable cells (lists/dicts/sets) — compare by repr
+    except (TypeError, NotImplementedError):  # unhashable cells (lists, dicts) — compare by repr
         unique_count = int(non_null.map(repr).nunique())
 
     semantic_type, confidence, signals = _infer_semantic_type(name, series, count, unique_count)
 
     try:
         sample_values = non_null.drop_duplicates().head(5).tolist()
-    except TypeError:
+    except (TypeError, NotImplementedError):
         sample_values = non_null.head(5).tolist()
     most_common = _value_counts_stable(series)
 
     numeric_stats = None
     if pd.api.types.is_numeric_dtype(series.dtype) and count:
-        numeric = pd.to_numeric(series, errors="coerce")
+        numeric = pd.to_numeric(non_null, errors="coerce")
         numeric_stats = {
             "min": float(numeric.min()),
             "max": float(numeric.max()),
@@ -368,7 +431,7 @@ def profile_dataframe(df: pd.DataFrame) -> DataFrameProfile:
     columns = [profile_column(df[c], name=str(c)) for c in df.columns]
     try:
         duplicate_row_count = int(df.duplicated().sum())
-    except TypeError:  # unhashable cells cannot be compared row-wise
+    except (TypeError, NotImplementedError):  # unhashable cells cannot be compared row-wise
         duplicate_row_count = 0
     return DataFrameProfile(
         n_rows=int(len(df)),

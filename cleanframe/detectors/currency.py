@@ -14,6 +14,7 @@ import re
 import numpy as np
 import pandas as pd
 
+from .._numparse import normalise_numeric_text
 from .._util import sample_non_null, snake_case, token_set
 from ..issues import Issues, _cap_examples
 from ..ops import _parse_number_scalar, observed_currencies
@@ -23,16 +24,16 @@ from .base import DetectorContext, detector
 _NUMBER_RUN_RE = re.compile(r"\d[\d., ' ]*\d|\d")
 
 
-def _convention_votes(values: list[str]) -> tuple[int, int, int]:
+def _convention_votes(values: list[str]) -> tuple[int, int, int, int]:
     """Count values that are *unambiguously* EU vs US, and the ambiguous ``1.234`` shape.
 
     ``1,234`` is ambiguous (US thousands or EU decimal) but so common as US thousands
-    that it votes for neither and the dot-decimal default stands. ``1.234`` is the
+    that it is only counted (last), to outweigh a stray ``12,34``. ``1.234`` is the
     dangerous mirror image: US decimal ``1.234`` or EU thousands ``1234``. It is counted
     separately so the detector can refuse to guess. Indian ``1,20,000`` and
     ``1,234,567`` can only be grouping, so they vote US.
     """
-    eu = us = ambiguous = 0
+    eu = us = ambiguous = grouped = 0
     for v in values:
         for run in _NUMBER_RUN_RE.findall(v):
             run = run.strip(" ., '")
@@ -46,6 +47,8 @@ def _convention_votes(values: list[str]) -> tuple[int, int, int]:
                 tail = run.rsplit(",", 1)[1]
                 if commas == 1 and (len(tail) in (1, 2) or len(tail) >= 4):
                     eu += 1
+                elif commas == 1:
+                    grouped += 1
                 elif commas >= 2:
                     us += 1
             elif dots:
@@ -56,7 +59,7 @@ def _convention_votes(values: list[str]) -> tuple[int, int, int]:
                     ambiguous += 1  # 1.234 / 2.000: thousands or decimals?
                 else:
                     us += 1  # 12.5 / 1200.75 / 0.500 / 1234.567
-    return eu, us, ambiguous
+    return eu, us, ambiguous, grouped
 
 
 def _decimal_convention(values: list[str]) -> dict[str, str]:
@@ -66,17 +69,42 @@ def _decimal_convention(values: list[str]) -> dict[str, str]:
     reporting nothing unparseable, so the convention is decided from the values.
     Only unambiguous evidence counts. If both conventions appear in one column the
     default is kept, so the values that do not fit it become visibly unparseable
-    rather than silently wrong.
+    rather than silently wrong. The same goes for one ``12,34`` among many ``1,234``.
     """
-    eu, us, _ambiguous = _convention_votes(values)
-    if eu and not us:
+    spaced = _spaced_convention(values)
+    if spaced:
+        return spaced
+    eu, us, _ambiguous, grouped = _convention_votes(values)
+    if eu > grouped and not us:
         return {"decimal": ",", "thousands": "."}
     return {}
 
 
+#: ``1 234,56`` (France, Poland, Sweden, SI) and ``1'234.50`` (Switzerland).
+_SPACED_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:([ '])\d{3})(?:\1\d{3})*(?:([.,])\d{1,2})?(?!\d)")
+_SHORT_TAIL_RE = re.compile(r"\d([.,])\d{1,2}(?!\d)")
+
+
+def _spaced_convention(values: list[str]) -> dict[str, str]:
+    """Numbers grouped by a space or an apostrophe, when every cell can be read that way."""
+    texts = [normalise_numeric_text(v) for v in values]
+    marks = {m.group(1) for t in texts if (m := _SPACED_RE.search(t))}
+    if len(marks) != 1:
+        return {}
+    tails = {m.group(1) for t in texts if (m := _SHORT_TAIL_RE.search(t))}
+    if len(tails) > 1:
+        return {}
+    convention = {"decimal": tails.pop() if tails else ".", "thousands": marks.pop()}
+    fits = sum(
+        not np.isnan(_parse_number_scalar(t, convention["decimal"], convention["thousands"], []))
+        for t in texts
+    )
+    return convention if fits >= 0.9 * len(texts) else {}
+
+
 def _only_ambiguous_grouping(values: list[str]) -> bool:
     """Every separator-bearing value is ``1.234``-shaped and nothing says which it is."""
-    eu, us, ambiguous = _convention_votes(values)
+    eu, us, ambiguous, _grouped = _convention_votes(values)
     return bool(ambiguous) and not eu and not us
 
 
@@ -116,7 +144,23 @@ def detect_currency(series: pd.Series, ctx: DetectorContext) -> Issues:
         1 for v in values if np.isnan(_parse_number_scalar(v, decimal, thousands, []))
     )
 
-    snake = snake_case(ctx.column or series.name or "amount")
+    if unparsed > 0.5 * len(values):
+        # A fix that blanks most of the column is not a fix.
+        issues.add(
+            "unsupported_number_format",
+            f"{unparsed} of {len(values)} money value(s), such as "
+            f"{next(v for v in values if np.isnan(_parse_number_scalar(v, decimal, thousands, [])))!r}, "
+            "carry a scale (M, k, lakh) or a format parse_number does not read. Left as text: "
+            "expand them with a replace op or a plugin op first.",
+            severity=Severity.WARNING,
+            column=ctx.column,
+            confidence=0.9,
+            evidence={"unparsed": unparsed, "examples": _cap_examples(values)},
+        )
+        return issues
+
+    name = str(ctx.column or series.name or "amount")
+    snake = snake_case(name) or name
     ops: list[Op] = []
     rename_to: str | None = None
 
@@ -151,7 +195,7 @@ def detect_currency(series: pd.Series, ctx: DetectorContext) -> Issues:
         "examples": _cap_examples(values),
     }
     if convention:
-        evidence["decimal_convention"] = "european"
+        evidence["decimal_convention"] = "european" if decimal == "," else "grouped"
     issues.add(
         "currency_format",
         f"Money column stored as text ({currency_note})"

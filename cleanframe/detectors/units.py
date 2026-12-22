@@ -8,7 +8,8 @@ import pandas as pd
 
 from .._util import sample_non_null
 from ..issues import Issues, _cap_examples
-from ..ops import UNIT_FAMILIES, parse_unit_scalar
+from ..ops import UNIT_FAMILIES, parse_plain_number, parse_unit_scalar
+from ..profile import units_are_evident
 from ..types import Op, Severity
 from .base import DetectorContext, detector
 
@@ -38,6 +39,8 @@ def detect_units(series: pd.Series, ctx: DetectorContext) -> Issues:
 
     if len(parsed) < max(2, int(0.5 * max(len(sample), 1))):
         return issues
+    if not units_are_evident(ctx.column or "", raw_examples):
+        return issues  # "5M" followers and "4G" networks are not metres and grams
 
     families: Counter[str] = Counter()
     units: Counter[str] = Counter()
@@ -56,6 +59,21 @@ def detect_units(series: pd.Series, ctx: DetectorContext) -> Issues:
         return issues
 
     mixed = len(distinct) > 1
+    bare = [v for v in sample if parse_unit_scalar(v) is None and _is_bare_number(v)]
+    if mixed and bare:
+        # "71" next to "70 kg" and "65000 g" could be either; the op would read it as the
+        # target unit, a silent 1000x error if that guess is wrong.
+        issues.add(
+            "ambiguous_units",
+            f"{len(bare)} value(s) such as {str(bare[0])!r} have no unit in a column that mixes "
+            f"{distinct}. Not guessed: add the unit, or a normalize_unit op whose target is the "
+            "unit the bare numbers are in.",
+            severity=Severity.WARNING,
+            confidence=0.9,
+            evidence={"family": family, "units": distinct, "count": len(bare),
+                      "examples": _cap_examples(bare)},
+        )
+        return issues
     # When units are mixed, normalize to the family SI base (matches README:
     # 5kg / 5000 g → grams). A single unit keeps that unit.
     if mixed:
@@ -81,6 +99,12 @@ def detect_units(series: pd.Series, ctx: DetectorContext) -> Issues:
         ops=[Op("normalize_unit", {"to": target})],
     )
     return issues
+
+
+def _is_bare_number(value: object) -> bool:
+    if isinstance(value, str):
+        return parse_plain_number(value.strip()) is not None
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 __all__ = ["detect_units"]

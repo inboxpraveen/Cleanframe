@@ -21,7 +21,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import re
 import warnings
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -48,6 +47,7 @@ from ._stream_io import (
     open_chunk_writer,
 )
 from ._util import check_output_target, temporary_sibling
+from .checks import _CMP_RE
 from .dataio import _check_csv_header, _check_row_widths, _refuse_empty_slice, _refuse_nul_bytes
 from .drift import DriftReport
 from .errors import CleanFrameError, CleanFrameWarning, OutputError
@@ -67,7 +67,6 @@ _STREAMABLE_OPS = frozenset(
         "normalize_unit", "drop_columns",
     }
 )
-_CMP_RE = re.compile(r"^(>=|<=|==|!=|>|<)\s*-?\d+(?:\.\d+)?$")
 _CSV_STREAM_SUFFIXES = set(CSV_SUFFIXES)
 
 
