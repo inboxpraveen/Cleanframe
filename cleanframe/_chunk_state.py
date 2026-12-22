@@ -26,8 +26,11 @@ from typing import Any
 
 import pandas as pd
 
-#: Distinct values remembered per op. Past this, new values are parsed every time.
-CACHE_VALUES = 100_000
+#: Distinct values remembered per op and in all, and the longest text worth keeping: at
+#: most some 50 MB for any file. Past this, values are parsed every time.
+CACHE_VALUES = 50_000
+CACHE_TOTAL = 250_000
+_CACHE_TEXT = 100
 _CACHE_FUNCTIONS = 256
 
 #: Position of the ``null`` validation policy, after every op of its column.
@@ -71,6 +74,7 @@ class StreamState:
     _seen: dict[tuple[str, int], set[_Outcome]] = field(default_factory=dict)
     _names: dict[tuple[str, int], str] = field(default_factory=dict)
     _cache: dict[Any, dict[str, Any]] = field(default_factory=dict)
+    _cached: int = 0
     _distinct: dict[tuple[str, int], set[str]] = field(default_factory=dict)
     #: While set, :func:`_util.map_pure` keeps each cell's own type.
     cell_by_cell: bool = False
@@ -122,7 +126,9 @@ class StreamState:
             name = self._names[column, at]
             pin = _whole_dtype(name, outcomes)
             if pin == "":
-                done.discard(column)  # only blank chunks differ, which changes nothing
+                # Only chunks without a value differ. Text output is the same; a Parquet or
+                # Feather column with no value at all may be stored as another type.
+                done.discard(column)
                 continue
             if pin is None or (column, at) in self.pins:
                 kinds = " and ".join(sorted({o.dtype for o in outcomes}))
@@ -164,8 +170,9 @@ class StreamState:
                 return known[value]
             except KeyError:
                 result = fn(value)
-                if len(known) < CACHE_VALUES:
+                if len(value) <= _CACHE_TEXT and len(known) < CACHE_VALUES and self._cached < CACHE_TOTAL:
                     known[value] = result
+                    self._cached += 1
                 return result
 
         return lookup
