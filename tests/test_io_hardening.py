@@ -200,6 +200,15 @@ def test_other_float_columns_keep_their_type(tmp_path, text):
     assert whole == streamed
 
 
+def test_whole_numbers_beyond_64_bits_stay_text(tmp_path):
+    src = tmp_path / "x.csv"
+    src.write_text(f"v,n\n{BIG},0\n,0\n{2**70},0\n", encoding="utf-8")
+    assert read_frame(src)["v"].dropna().tolist() == [str(BIG), str(2**70)]
+    for chunksize in (1, 2):
+        whole, streamed = both(src, recipe(), tmp_path, chunksize=chunksize)
+        assert whole == streamed
+
+
 def test_diff_reports_a_rounded_id():
     before = pd.Series([BIG, None], dtype="Int64")
     after = before.astype("float64")
@@ -654,7 +663,9 @@ def test_cache_tells_equal_keys_of_other_types_apart():
 
 def test_cache_is_bounded(monkeypatch):
     monkeypatch.setattr(_chunk_state, "CACHE_VALUES", 10)
+    monkeypatch.setattr(_chunk_state, "CACHE_TOTAL", 15)
     state = _chunk_state.StreamState(rows=10_000)
-    fn = state.cached(lambda v: v)
-    assert [fn(str(i)) for i in range(50)] == [str(i) for i in range(50)]
-    assert [len(known) for known in state._cache.values()] == [10]
+    for fn in (state.cached(lambda v: v), state.cached(lambda v: v + "")):
+        assert fn("long" * 100) == "long" * 100
+        assert [fn(str(i)) for i in range(50)] == [str(i) for i in range(50)]
+    assert [len(known) for known in state._cache.values()] == [10, 5]
