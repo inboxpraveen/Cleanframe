@@ -19,7 +19,7 @@ import pandas as pd
 from ._util import DEFAULT_MAX_DIFF_CHANGES
 from .diff import CellDiff, compute_diff
 from .errors import CleanFrameWarning, ExecutionError
-from .ops import apply_column_op, apply_frame_op, check_column_currency
+from .ops import _keep_text_dtype, apply_column_op, apply_frame_op, check_column_currency
 from .recipe import Recipe
 from .types import Mode
 from .validate import ValidationResult, apply_validations
@@ -138,7 +138,7 @@ def execute(
                         f"Column {src!r} emits {name!r} more than once; rename one target."
                     )
                 emitted[name] = extra
-        work[src] = series
+        work[src] = _keep_text_dtype(series, work[src].dtype)
         if lost is not None:
             nulled[src] = int(lost.sum())
         for name, extra in emitted.items():

@@ -21,7 +21,7 @@ from .dataio import read_frame
 from .detectors import run_detectors
 from .drift import DriftReport, detect_drift, learn_unparsed_dates
 from .errors import CleanFrameError, CleanFrameWarning, DriftError
-from .executor import execute
+from .executor import ExecutionResult, execute
 from .gates import QualityGate
 from .issues import Issues
 from .planner import Planner, RulesPlanner, plan_recipe
@@ -156,6 +156,29 @@ def _as_frame(
         )
         return ensure_string_columns(df), source or str(data)
     raise CleanFrameError(f"Expected a DataFrame or file path, got {type(data).__name__}.")
+
+
+def _restore_index(result: ExecutionResult, index: pd.Index) -> None:
+    """Give the cleaned and quarantined rows the labels they had in the caller's frame.
+
+    ``execute`` works on positional row ids 0..n-1 (the ids the diff reports), which
+    would drop a caller's index: after ``df.set_index("order_id")`` the ids themselves.
+    Rows are matched by position, never by label, so duplicate labels are safe.
+    """
+    if isinstance(index, pd.RangeIndex) and index.equals(pd.RangeIndex(len(index))) and index.name is None:
+        return  # the labels already are the positions
+    for name in ("dataframe", "quarantine"):
+        frame = getattr(result, name)
+        rows = frame.index
+        if name == "quarantine" and frame.empty and not len(frame.columns):
+            continue  # nothing was quarantined: a bare empty frame
+        if not pd.api.types.is_integer_dtype(rows.dtype) or (
+            len(rows) and (rows.min() < 0 or rows.max() >= len(index))
+        ):
+            continue  # a custom frame op made its own rows; their labels are its own
+        frame = frame.copy(deep=False)
+        frame.index = index.take(rows)
+        setattr(result, name, frame)
 
 
 def _resolve_schema(schema: Any) -> Schema | None:
@@ -327,8 +350,9 @@ def clean(
     to the rules planner when an LLM call fails. Pass ``False`` to make such a
     failure raise instead of quietly producing a rules-only recipe.
 
-    The returned frame is indexed 0..n-1: replaying a recipe re-keys rows to the
-    stable positional row ids the diff and quarantine refer to.
+    A DataFrame keeps its index: every surviving and quarantined row has the label it
+    came in with. The diff refers to rows by position (``df.iloc[row_id]``). The input
+    frame is never modified.
 
     Parameters
     ----------
@@ -481,6 +505,7 @@ def clean(
 
     max_diff = options.get("max_diff_changes", DEFAULT_MAX_DIFF_CHANGES)
     exec_result = execute(recipe, df, mode=mode, max_diff_changes=max_diff)
+    _restore_index(exec_result, df.index)
 
     return CleanResult(
         dataframe=exec_result.dataframe,
@@ -699,6 +724,7 @@ def apply_recipe(
                 warnings.warn("CleanFrame: " + drift.render(), CleanFrameWarning, stacklevel=2)
 
     exec_result = execute(recipe_obj, df, mode=mode)
+    _restore_index(exec_result, df.index)
     log = list(exec_result.log)
     if drift is not None and drift.has_drift:
         log.insert(0, "drift detected: " + "; ".join(f.message for f in drift.findings))

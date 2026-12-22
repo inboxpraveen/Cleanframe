@@ -95,14 +95,14 @@ def _date_source() -> str:
 
 
 def _fill_source() -> str:
-    """The executor's ``fill_na`` helpers, embedded verbatim."""
+    """The executor's ``fill_na`` and text-dtype helpers, embedded verbatim."""
     import inspect
 
     from . import ops
 
     return "\n" + "\n\n".join(
         inspect.getsource(fn)
-        for fn in (ops._parse_text, ops._fill_needs_object, ops._fill_missing)
+        for fn in (ops._parse_text, ops._fill_needs_object, ops._fill_missing, ops._keep_text_dtype)
     )
 
 
@@ -707,10 +707,17 @@ def generate_code(
                     f"        df[{col_recipe.source!r}].map(lambda v: check_currency_text("
                     f"v, {col_recipe.currency!r}, _CURRENCY_SYMBOLS, _CURRENCY_WORDS, _KNOWN_CODES))"
                 )
+            if col_recipe.ops:
+                lines.append(f"        _dtype = df[{col_recipe.source!r}].dtype")
             for op in col_recipe.ops:
                 lines.extend(
                     "    " + ln if ln.strip() else ln
                     for ln in _emit_column_op(op, col_recipe.source, unsupported)
+                )
+            if col_recipe.ops:
+                lines.append(
+                    f"        df[{col_recipe.source!r}] = "
+                    f"_keep_text_dtype(df[{col_recipe.source!r}], _dtype)"
                 )
             lines.append("    else:")
             lines.append(
