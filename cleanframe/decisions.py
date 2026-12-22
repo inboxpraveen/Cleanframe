@@ -40,6 +40,7 @@ library so no SDK is required.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import math
@@ -48,17 +49,20 @@ import time
 import urllib.error
 import urllib.request
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlparse
 
 import pandas as pd
 
 from ._version import __version__
-from .errors import CleanFrameWarning, LLMError
+from .errors import CleanFrameWarning, LLMError, RequestNotSent
 from .issues import Issue, Issues, Proposal
 from .types import LLMExposure, Mode, Op, Severity
+
+if TYPE_CHECKING:
+    from .llm import TokenBudget
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +92,10 @@ _MAX_RETRY_WAIT = 10.0
 
 class DecisionError(LLMError):
     """A decision backend is misconfigured, unreachable, or returned an unusable answer."""
+
+
+class _DecisionNotSent(DecisionError, RequestNotSent):
+    """The question was refused on this machine; nothing was sent."""
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +172,8 @@ class Question:
 class Answer:
     """A typed answer. ``probabilities`` always maps every known label to a float.
 
-    For a noul the labels are ``yes``/``no``; for a score they are ``"0".."n-1"``.
+    For a noul the labels are ``yes``/``no``; for a score they are ``"0".."n-1"``. They
+    may add up to less than 1: what a backend leaves out is not given to any label.
     """
 
     type: str
@@ -229,28 +238,47 @@ def _prob(value: Any) -> float | None:
 
 
 def _weight(value: Any) -> float | None:
-    """A finite, non-negative weight (an LLM may answer 60 for 60%)."""
+    """A finite, non-negative number (an LLM may answer 60 for 60%)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     f = float(value)
     return f if math.isfinite(f) and f >= 0 else None
 
 
-def _normalise(raw: Any, labels: list[str], *, weights: bool = False) -> dict[str, float] | None:
-    """Turn a label -> probability mapping into a distribution over ``labels``.
+def _normalise(raw: Any, labels: list[str]) -> dict[str, float] | None:
+    """Turn a label -> probability mapping into probabilities for ``labels``.
 
-    Unknown labels are dropped and missing ones count as 0. With ``weights`` the
-    numbers are relative weights rather than probabilities (an LLM may answer in
-    percent). Returns ``None`` when no usable probability mass remains.
+    Mass the reply leaves out stays unassigned, so ``{"yes": 0.6}`` is 0.6 and never a
+    certainty: only a total above 1 is scaled down. Numbers above 1 are percentages.
+    A label matches whatever its case when that is unambiguous. ``None``, no answer, when
+    any mass sits on a label that was not offered: it is unknown what was meant by it.
     """
     if not isinstance(raw, dict):
         return None
-    read = _weight if weights else _prob
-    probs = {label: (read(raw.get(label)) or 0.0) for label in labels}
+    folded: dict[str, list[str]] = {}
+    for label in labels:
+        folded.setdefault(label.strip().casefold(), []).append(label)
+    probs = dict.fromkeys(labels, 0.0)
+    seen: set[str] = set()
+    for key, value in raw.items():
+        mass = _weight(value)
+        if not mass:
+            continue
+        name = str(key)
+        if name not in probs:
+            matches = folded.get(name.strip().casefold(), [])
+            if len(matches) != 1:
+                return None
+            name = matches[0]
+        if name in seen:
+            return None
+        seen.add(name)
+        probs[name] = mass
     total = sum(probs.values())
     if total <= 0:
         return None
-    return {label: p / total for label, p in probs.items()}
+    whole = 100.0 if max(probs.values()) > 1 else 1.0
+    return {label: p / max(total, whole) for label, p in probs.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +287,33 @@ def _normalise(raw: Any, labels: list[str], *, weights: bool = False) -> dict[st
 def _is_local(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
     return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect: urllib would repeat the bearer key to the new address."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _check_base_url(base_url: str) -> str:
+    """``base_url`` ready to be extended, or an error that never quotes a secret in it."""
+    authority = base_url.split("://")[-1].split("/")[0]
+    if "@" in authority or "?" in base_url or "#" in base_url:
+        raise DecisionError(
+            "The decision backend URL must be a plain address without a user name, password, "
+            "query or fragment. Send a key through the backend's API key variable."
+        )
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https"):
+        raise DecisionError(
+            f"Decision backend URL must start with http:// or https://, got {base_url!r}."
+        )
+    try:
+        parsed.port  # noqa: B018 - parsed on access; http.client would quote a bad one
+    except ValueError:
+        raise DecisionError("The decision backend URL has a port that is not a number.") from None
+    return base_url.rstrip("/")
 
 
 class SystemOneClient:
@@ -285,7 +340,7 @@ class SystemOneClient:
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.model = model
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _check_base_url(base_url)
         self._api_key = api_key
         self._key_env = key_env
         self.provider = provider
@@ -293,12 +348,7 @@ class SystemOneClient:
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff = max(0.0, float(retry_backoff))
         self._extra_headers = dict(extra_headers or {})
-        scheme = urlparse(self.base_url).scheme
-        if scheme not in ("http", "https"):
-            raise DecisionError(
-                f"Decision backend URL must start with http:// or https://, got {base_url!r}."
-            )
-        if scheme == "http" and not _is_local(self.base_url):
+        if self.base_url.startswith("http://") and not _is_local(self.base_url):
             warnings.warn(
                 f"CleanFrame: the decision backend {self.base_url} is plain http on a "
                 "non-local host - questions (and any values they carry) travel unencrypted.",
@@ -310,10 +360,16 @@ class SystemOneClient:
         return f"SystemOneClient(model={self.model!r}, base_url={self.base_url!r})"
 
     def decide(self, state: Any, questions: dict[str, Question]) -> DecisionResponse:
+        from .llm import usable_key
+
         if not questions:
             raise DecisionError("At least one question is required.")
-        if self._key_env and not self._api_key:
-            raise DecisionError(
+        try:
+            key = usable_key(self._api_key, self._key_env or f"The {self.provider} key")
+        except RequestNotSent as exc:
+            raise _DecisionNotSent(str(exc)) from None
+        if self._key_env and not key:
+            raise _DecisionNotSent(
                 f"No API key for the {self.provider} decision backend: set {self._key_env}."
             )
         body = {
@@ -321,10 +377,12 @@ class SystemOneClient:
             "state": state,
             "questions": {name: q.to_wire() for name, q in questions.items()},
         }
-        raw = self._post(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+        raw = self._post(json.dumps(body, ensure_ascii=False).encode("utf-8"), key)
         return parse_system_one_response(raw, questions, default_model=self.model)
 
-    def _post(self, data: bytes) -> dict:
+    def _post(self, data: bytes, key: str | None) -> dict:
+        from .llm import redact
+
         url = self.base_url + "/v1/systemone"
         headers = {
             "Content-Type": "application/json",
@@ -332,18 +390,25 @@ class SystemOneClient:
             "User-Agent": f"cleanframe/{__version__}",
             **self._extra_headers,
         }
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        opener = urllib.request.build_opener(_NoRedirect)
         attempt = 0
         while True:
             request = urllib.request.Request(url, data=data, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as resp:  # noqa: S310 - scheme checked in __init__
+                with opener.open(request, timeout=self.timeout) as resp:
                     payload = resp.read()
                 break
             except urllib.error.HTTPError as exc:
                 status = exc.code
-                detail = _error_detail(exc)
+                if 300 <= status < 400:
+                    raise DecisionError(
+                        f"The {self.provider} decision backend answered with a redirect (HTTP "
+                        f"{status}), which is not followed because it would pass the API key on. "
+                        "Set the base URL to the final address."
+                    ) from None
+                detail = redact(_error_detail(exc), key)
                 if status in _RETRY_STATUSES and attempt < self.max_retries:
                     time.sleep(self._wait(attempt, exc.headers.get("retry-after") if exc.headers else None))
                     attempt += 1
@@ -351,15 +416,22 @@ class SystemOneClient:
                 raise DecisionError(
                     f"The {self.provider} decision backend returned HTTP {status}{detail}."
                 ) from None
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except urllib.error.URLError as exc:
+                # The request was not delivered, so sending it again cannot bill twice.
                 if attempt < self.max_retries:
                     time.sleep(self._wait(attempt, None))
                     attempt += 1
                     continue
-                reason = getattr(exc, "reason", exc)
-                raise DecisionError(
-                    f"Could not reach the {self.provider} decision backend at {self.base_url}: {reason}"
-                ) from None
+                raise DecisionError(redact(
+                    f"Could not reach the {self.provider} decision backend at "
+                    f"{self.base_url}: {exc.reason}", key,
+                )) from None
+            except (OSError, http.client.HTTPException) as exc:
+                # The backend has the request and may be answering (and billing) it.
+                raise DecisionError(redact(
+                    f"The {self.provider} decision backend at {self.base_url} took the request "
+                    f"but sent no complete answer: {exc}", key,
+                )) from None
         try:
             decoded = json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -397,10 +469,21 @@ def parse_system_one_response(
     Accepts the extra fields open servers add (``abstained``, ``unknown_probability``):
     an abstention is treated as no answer.
     """
+    usage_raw = raw.get("usage")
+    usage: dict[str, Any] = usage_raw if isinstance(usage_raw, dict) else {}
+    answers: dict[str, Answer] = {}
+    response = DecisionResponse(
+        answers=answers,
+        model=str(raw.get("model") or default_model),
+        input_tokens=_int(usage.get("input_tokens")),
+        output_tokens=_int(usage.get("output_tokens")),
+        cost=_prob_free_float(usage.get("cost")),
+    )
     answers_raw = raw.get("answers")
     if not isinstance(answers_raw, dict):
-        raise DecisionError("The decision backend's response has no 'answers' object.")
-    answers: dict[str, Answer] = {}
+        error = DecisionError("The decision backend's response has no 'answers' object.")
+        error.usage = response
+        raise error
     for name, question in questions.items():
         entry = answers_raw.get(name)
         if not isinstance(entry, dict) or entry.get("type") != question.type:
@@ -410,16 +493,7 @@ def parse_system_one_response(
         answer = _parse_answer(entry, question)
         if answer is not None:
             answers[name] = answer
-    usage_raw = raw.get("usage")
-    usage: dict[str, Any] = usage_raw if isinstance(usage_raw, dict) else {}
-    cost = _prob_free_float(usage.get("cost"))
-    return DecisionResponse(
-        answers=answers,
-        model=str(raw.get("model") or default_model),
-        input_tokens=_int(usage.get("input_tokens")),
-        output_tokens=_int(usage.get("output_tokens")),
-        cost=cost,
-    )
+    return response
 
 
 def _parse_answer(entry: dict, question: Question) -> Answer | None:
@@ -435,7 +509,7 @@ def _parse_answer(entry: dict, question: Question) -> Answer | None:
     confidence = _prob(entry.get("confidence"))
     if question.type == CHOICE:
         label = entry.get("choice")
-        if label not in probs:
+        if not isinstance(label, str) or label not in probs:
             return None
         return Answer(CHOICE, probs, choice=str(label), confidence=confidence)
     score = entry.get("score")
@@ -464,7 +538,7 @@ Return ONLY a JSON object (no markdown fences) of this exact shape:
 {"answers": {"<question name>": {"probabilities": {"<option>": <0..1>, ...}}, ...}}
 
 Rules:
-- Use the option labels exactly as given. Options you leave out count as 0.
+- Use the option labels exactly as given, and no others. Options you leave out count as 0.
 - The probabilities of a question should sum to 1.
 - yes/no questions have the options "yes" and "no".
 - Be calibrated: say 0.6 when you are unsure, not 0.99. When the evidence does not \
@@ -489,8 +563,10 @@ class LLMDecisionClient:
         self.model = f"llm:{getattr(client, 'model', 'custom')}"
         self.max_output_tokens = max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
 
-    def decide(self, state: Any, questions: dict[str, Question]) -> DecisionResponse:
-        from .llm import _extract_json_object, check_answer, finished_on_its_own
+    def decide(
+        self, state: Any, questions: dict[str, Question], *, budget: TokenBudget | None = None
+    ) -> DecisionResponse:
+        from .llm import _extract_json_object, check_answer, complete_within, finished_on_its_own
 
         payload = {
             "state": state,
@@ -504,24 +580,31 @@ class LLMDecisionClient:
             },
         }
         user = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        response = self.client.complete(_LLM_DECISION_PROMPT, user, max_tokens=self.max_output_tokens)
+        response, cap = complete_within(
+            self.client, _LLM_DECISION_PROMPT, user, max_tokens=self.max_output_tokens, budget=budget
+        )
         try:
-            check_answer(response, self.max_output_tokens)
+            check_answer(response, cap)
             data = json.loads(
-                _extract_json_object(response.text, close_unbalanced=finished_on_its_own(response))
+                _extract_json_object(
+                    response.text, close_unbalanced=finished_on_its_own(response),
+                    keys=("answers", *questions),
+                )
             )
-        except (LLMError, json.JSONDecodeError) as exc:
+        except LLMError as exc:
             cut = getattr(response, "finish_reason", None) == "length"
-            raise DecisionError(
+            error = DecisionError(
                 f"The LLM did not return usable JSON answers: {exc}"
                 + (" (the answer hit the output cap)" if cut and "cap" not in str(exc) else "")
-            ) from exc
+            )
+            error.usage = response
+            raise error from exc
         answers_raw = data.get("answers", data) if isinstance(data, dict) else {}
         answers: dict[str, Answer] = {}
         for name, question in questions.items():
             entry = answers_raw.get(name) if isinstance(answers_raw, dict) else None
             raw_probs = entry.get("probabilities") if isinstance(entry, dict) else None
-            probs = _normalise(raw_probs, question.labels, weights=True)
+            probs = _normalise(raw_probs, question.labels)
             if probs is None:
                 continue
             if question.type == NOUL:
@@ -793,16 +876,56 @@ class _Batch:
 
 
 class _Asker:
-    """Sends batches within the question budget and keeps the log's counters."""
+    """Sends batches within the question and token budgets, and keeps the log's counters."""
 
-    def __init__(self, client: DecisionClient, log: DecisionLog, max_questions: int, fallback: bool):
+    def __init__(
+        self, client: DecisionClient, log: DecisionLog, max_questions: int, fallback: bool,
+        budget: TokenBudget | None = None,
+    ):
         self.client = client
         self.log = log
         self.remaining = max(0, int(max_questions))
         self.fallback = fallback
+        self.budget = budget
         self.dead = False
 
-    def ask(self, batch: _Batch) -> dict[str, Answer]:
+    def _request(self, state: Any, questions: dict[str, Question]) -> DecisionResponse:
+        client, budget = self.client, self.budget
+        if isinstance(client, LLMDecisionClient):
+            return client.decide(state, questions, budget=budget)
+        prompt = ""
+        if budget is not None:
+            wire = {name: q.to_wire() for name, q in questions.items()}
+            prompt = json.dumps([state, wire], ensure_ascii=False, default=str)
+            budget.cap(prompt, 0, minimum=0)
+        try:
+            response = client.decide(state, questions)
+        except RequestNotSent:
+            raise
+        except Exception as exc:
+            if budget is not None and getattr(exc, "usage", None) is None:
+                budget.charge_unanswered(prompt)
+            elif budget is not None:
+                budget.charge(exc.usage, prompt)  # type: ignore[attr-defined]
+            raise
+        if budget is not None:
+            budget.charge(response, prompt)
+        if not isinstance(getattr(response, "answers", None), Mapping):
+            raise DecisionError(
+                "The decision backend must return a DecisionResponse with an answers mapping, "
+                f"got {type(response).__name__}."
+            )
+        return response
+
+    def _count_usage(self, reply: Any) -> None:
+        self.log.input_tokens += int(getattr(reply, "input_tokens", 0) or 0)
+        self.log.output_tokens += int(getattr(reply, "output_tokens", 0) or 0)
+        cost = getattr(reply, "cost", None)
+        if cost is not None:
+            self.log.cost = (self.log.cost or 0.0) + cost
+
+    def ask(self, batch: _Batch, *, values_of: Sequence[str] = ()) -> dict[str, Answer]:
+        """Answers to ``batch``; ``values_of`` names the columns whose cells it carries."""
         names = list(batch.questions)
         if self.dead:
             self.log.skipped += len(names)
@@ -814,10 +937,13 @@ class _Asker:
         for start in range(0, len(names), _MAX_QUESTIONS_PER_REQUEST):
             chunk = {n: batch.questions[n] for n in names[start : start + _MAX_QUESTIONS_PER_REQUEST]}
             try:
-                response = self.client.decide(batch.state, chunk)
+                response = self._request(batch.state, chunk)
             except Exception as exc:  # noqa: BLE001 - every backend failure takes one path
+                if not isinstance(exc, RequestNotSent):
+                    self.log.values_sent.extend(values_of)
+                self._count_usage(getattr(exc, "usage", None))
                 if not self.fallback:
-                    if isinstance(exc, DecisionError):
+                    if isinstance(exc, LLMError):
                         raise
                     raise DecisionError(f"Decision request failed: {exc}") from exc
                 self.dead = True
@@ -828,22 +954,20 @@ class _Asker:
                     f"CleanFrame: the decision backend failed ({exc}); continuing with the "
                     "rules-only plan for the remaining questions. See recipe.meta['decisions'].",
                     CleanFrameWarning,
-                    stacklevel=4,
+                    stacklevel=5,
                 )
                 return answers
+            self.log.values_sent.extend(values_of)
             self.remaining -= len(chunk)
             self.log.asked += len(chunk)
             self.log.requests += 1
-            self.log.input_tokens += response.input_tokens
-            self.log.output_tokens += response.output_tokens
-            if response.cost is not None:
-                self.log.cost = (self.log.cost or 0.0) + response.cost
-            if response.model and response.model != self.log.model:
-                self.log.model = response.model
-            for name in chunk:
-                if name in response.answers:
-                    answers[name] = response.answers[name]
-            self.log.answered += sum(1 for name in chunk if name in response.answers)
+            self._count_usage(response)
+            model = getattr(response, "model", None)
+            if model and model != self.log.model:
+                self.log.model = str(model)
+            usable = {n: a for n in chunk if isinstance(a := response.answers.get(n), Answer)}
+            answers.update(usable)
+            self.log.answered += len(usable)
         return answers
 
 
@@ -860,14 +984,16 @@ def refine_issues(
     max_questions: int = DEFAULT_MAX_QUESTIONS,
     options: dict[str, Any] | None = None,
     fallback: bool = True,
+    budget: int | TokenBudget | None = None,
 ) -> tuple[Issues, DecisionLog]:
     """Ask ``client`` the judgment calls in ``issues`` and return refined issues.
 
     The returned issues feed the ordinary planner: accepted answers become fixes whose
     confidence is the answer's probability, everything else becomes an informational
-    suggestion. ``issues`` itself is not modified.
+    suggestion. ``issues`` itself is not modified. ``budget`` caps the tokens of all
+    requests together.
     """
-    from .llm import coerce_exposure
+    from .llm import TokenBudget, coerce_exposure, refuse_headerless
     from .planner import MODE_THRESHOLDS
 
     mode = Mode.coerce(mode)
@@ -885,31 +1011,46 @@ def refine_issues(
         log.notes.append("llm_exposure='none': no decision questions were asked")
         return out, log
 
-    asker = _Asker(client, log, max_questions, fallback)
+    if not isinstance(client, RulesDecisionClient):
+        try:
+            refuse_headerless(profile, exposure)
+        except RequestNotSent as exc:
+            if not fallback:
+                raise _DecisionNotSent(str(exc)) from None
+            log.error = str(exc)
+            warnings.warn(
+                f"CleanFrame: no decision question was asked. {exc}", CleanFrameWarning, stacklevel=3
+            )
+            return out, log
+
+    asker = _Asker(client, log, max_questions, fallback, TokenBudget.of(budget))
     options = options or {}
     sample = exposure is LLMExposure.SAMPLE
 
-    out = _decide_schema(df, profile, out, schema, asker, log, accept, sample)
-    out = _decide_null_tokens(df, profile, out, asker, log, accept, sample)
-    if sample:
-        out = _decide_categories(df, profile, out, asker, log, accept, options)
-    elif _has_category_columns(df, profile):
-        log.notes.append(
-            "category alias / typo questions need llm_exposure='sample' (they send the "
-            "column's distinct values); they were not asked"
-        )
+    try:
+        out = _decide_schema(df, profile, out, schema, asker, log, accept, sample)
+        out = _decide_null_tokens(df, profile, out, asker, log, accept, sample)
+        if sample:
+            out = _decide_categories(df, profile, out, asker, log, accept, options)
+        elif _has_category_columns(df, profile):
+            log.notes.append(
+                "category alias / typo questions need llm_exposure='sample' (they send the "
+                "column's distinct values); they were not asked"
+            )
+    finally:
+        # Also when a failed request ends the run: its values had left the machine.
+        log.values_sent = sorted(set(log.values_sent))
+        if log.values_sent:
+            warnings.warn(
+                "CleanFrame: llm_exposure='sample' sent cell values to the decision backend "
+                "(distinct category values verbatim; example values redacted as for the LLM "
+                f"planner) for column(s): {', '.join(log.values_sent)}.",
+                CleanFrameWarning,
+                stacklevel=3,
+            )
     if log.skipped and not log.error:
         log.notes.append(
             f"{log.skipped} question(s) were not asked: max_decisions={max_questions} was reached"
-        )
-    if log.values_sent:
-        log.values_sent = sorted(set(log.values_sent))
-        warnings.warn(
-            "CleanFrame: llm_exposure='sample' sent cell values to the decision backend "
-            "(distinct category values verbatim; example values redacted as for the LLM "
-            f"planner) for column(s): {', '.join(log.values_sent)}.",
-            CleanFrameWarning,
-            stacklevel=3,
         )
     logger.info(
         "decisions: %d asked, %d answered, %d applied (%s)",
@@ -980,22 +1121,20 @@ def _decide_schema(df, profile, issues: Issues, schema, asker: _Asker, log: Deci
     if not candidates:
         return issues
     overview = _column_overview(df, profile, candidates, sample)
-    patterns = {e["column"]: e for e in overview}
     state = {
         "task": "Map the columns of a messy data file onto a target schema.",
         "source_columns": overview,
     }
     questions: dict[str, Question] = {}
     for i, scol in enumerate(targets):
-        option_desc = {
-            src: f"semantic type {patterns[src]['semantic_type']}; values look like "
-            + (", ".join(patterns[src]["value_patterns"]) or "(empty)")
-            for src in candidates
-        }
+        # source_columns describes each candidate once; repeating that in every question
+        # multiplied the prompt by the number of targets.
+        option_desc: dict[str, str | None] = dict.fromkeys(candidates)
         option_desc[NO_MATCH] = "None of these columns holds this field."
         questions[f"map_{i}"] = Question.choice(
             f"Which source column holds the target field {scol.name!r} "
-            f"(expected type: {scol.dtype})?",
+            f"(expected type: {scol.dtype})? The state's source_columns list each column's "
+            "type and value patterns.",
             option_desc,
             context={
                 "kind": "schema_match",
@@ -1004,9 +1143,9 @@ def _decide_schema(df, profile, issues: Issues, schema, asker: _Asker, log: Deci
                 "options": candidates,
             },
         )
-    answers = asker.ask(_Batch("schema_match", None, state, questions))
-    if sample and answers:
-        log.values_sent.extend(candidates)
+    answers = asker.ask(
+        _Batch("schema_match", None, state, questions), values_of=candidates if sample else ()
+    )
 
     # Resolve: a source may serve one target; the more probable claim wins.
     claims: list[tuple[float, str, str]] = []
@@ -1119,9 +1258,9 @@ def _decide_null_tokens(df, profile, issues: Issues, asker: _Asker, log: Decisio
             )
             for k, token in enumerate(tokens)
         }
-        answers = asker.ask(_Batch("null_token", column, state, questions))
-        if sample and answers:
-            log.values_sent.append(column)
+        answers = asker.ask(
+            _Batch("null_token", column, state, questions), values_of=[column] if sample else ()
+        )
         accepted: list[tuple[str, float]] = []
         for name, question in questions.items():
             answer = answers.get(name)
@@ -1226,7 +1365,6 @@ def _decide_categories(df, profile, issues: Issues, asker: _Asker, log: Decision
             continue
         counts = counts_or_none
         seed = seed_maps.get(column) if isinstance(seed_maps, dict) else None
-        sent = False
 
         # 1) Check each fuzzy (typo) merge the rules made.
         groups, canon_of_group, cluster_rep = _cluster_groups(counts)
@@ -1252,8 +1390,9 @@ def _decide_categories(df, profile, issues: Issues, asker: _Asker, log: Decision
                 )
                 for k, (variant, canonical) in enumerate(merges)
             }
-            answers = asker.ask(_Batch("category_merge", column, state, questions))
-            sent = bool(answers)
+            answers = asker.ask(
+                _Batch("category_merge", column, state, questions), values_of=[column]
+            )
             for name, question in questions.items():
                 variant = question.context["variant"]
                 canonical = question.context["canonical"]
@@ -1289,8 +1428,6 @@ def _decide_categories(df, profile, issues: Issues, asker: _Asker, log: Decision
             target = mapping.get(value, value)
             canon_counts[target] = canon_counts.get(target, 0) + n
         if len(canon_counts) < 2:
-            if sent:
-                log.values_sent.append(column)
             continue
         ranked = [v for v in sorted(canon_counts, key=lambda v: (-canon_counts[v], v)) if v.strip()]
         seeded = set((seed or {}).keys()) | set((seed or {}).values())
@@ -1301,8 +1438,6 @@ def _decide_categories(df, profile, issues: Issues, asker: _Asker, log: Decision
             if v != ranked[0] and v not in seeded and _alias_candidate(v)
         ][:_MAX_ALIAS_QUESTIONS_PER_COLUMN]
         if not subjects:
-            if sent:
-                log.values_sent.append(column)
             continue
         state = _category_state(column, canon_counts)
         questions = {}
@@ -1317,9 +1452,7 @@ def _decide_categories(df, profile, issues: Issues, asker: _Asker, log: Decision
                 criteria,
                 context={"kind": "category_alias", "column": column, "value": value, "options": opts},
             )
-        answers = asker.ask(_Batch("category_alias", column, state, questions))
-        if answers or sent:
-            log.values_sent.append(column)
+        answers = asker.ask(_Batch("category_alias", column, state, questions), values_of=[column])
         edges: list[tuple[float, str, str]] = []
         suggestions: list[str] = []
         for name, question in questions.items():
