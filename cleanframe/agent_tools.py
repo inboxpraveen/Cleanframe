@@ -99,7 +99,7 @@ _HIDDEN = "<hidden>"
 
 #: File types ``apply_recipe`` may write (CleanFrame's writer dispatches on the suffix).
 DATA_SUFFIXES = (
-    ".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".parquet", ".feather", ".arrow",
+    ".csv", ".tsv", ".txt", ".xlsx", ".parquet", ".feather", ".arrow",
     ".json", ".jsonl", ".ndjson",
 )
 _RECIPE_SUFFIXES = (".yaml", ".yml")
@@ -791,7 +791,7 @@ def apply_recipe(
     Args:
         path: Data file to clean (absolute path recommended).
         recipe: Recipe YAML from suggest_recipe (or hand-written).
-        out: Cleaned data output: .csv, .tsv, .txt, .xlsx, .xlsm, .parquet, .json or .jsonl/.ndjson.
+        out: Cleaned data output: .csv, .tsv, .txt, .xlsx, .parquet, .json or .jsonl/.ndjson.
             Never the input file (always refused).
         mode: "review" (default), "auto", or "strict" (drift or any validation
             failure becomes an error).
@@ -835,12 +835,12 @@ def _apply_recipe(
 
     loaded = _load_single_recipe(recipe_path)
     result = _apply(str(src), loaded, mode=mode_value, on_drift=on_drift)
-    if out_path is not None:
-        write_frame(result.dataframe, out_path, source=str(src))
     q_written = None
     if q_path is not None and result.has_quarantine:
         write_frame(result.quarantine, q_path, source=str(src))
         q_written = str(q_path)
+    if out_path is not None:
+        write_frame(result.dataframe, out_path, source=str(src))
 
     drift: dict[str, Any]
     if result.drift is not None:
