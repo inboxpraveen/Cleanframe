@@ -64,8 +64,10 @@ because the old value was wrong: see "Check before upgrading".
   40-column file with long names.
 - Output and quarantine names are checked before any work starts, and the quarantine file is
   written before the cleaned one.
-- Streaming uses about a quarter less CPU time. Values repeated across chunks are parsed
-  once, and `title_case` is several times faster.
+- On a million-row CSV, replay uses about a third less CPU time for a whole file and a sixth
+  less when streamed, with byte-identical output. `parse_number`, `normalize_phone` and
+  `title_case` are several times faster on ordinary values. Streaming remembers repeated
+  values, which takes up to about 70 MB more memory.
 
 ### Fixed
 

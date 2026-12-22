@@ -30,6 +30,8 @@ import numpy as np
 _ZERO_WIDTH = {ord(c): None for c in "​‌‍‎‏⁠﻿"}
 _MINUS = {ord(c): "-" for c in "−‐‑‒–"}
 _EXPONENT_RE = re.compile(r"[eE][+-]?\d+$")
+#: The other common cell: "$1,234.56". Short enough to be finite, and never a sign.
+_PLAIN_MONEY_RE = re.compile(r"[$€£₹]?(?:[1-9][0-9]{0,2}(?:,[0-9]{3}){0,20}|0)(?:\.[0-9]+)?\Z")
 _PLAIN_NUMBER_RE = re.compile(r"[+-]?\d+(?:\.\d+)?$")
 _HAS_DIGIT_RE = re.compile(r"\d")
 _ALNUM_RE = re.compile(r"[^\W_]")
@@ -99,6 +101,8 @@ def parse_number_text(value, decimal=".", thousands=",", symbols=()):
         if result != result or result in (_INF, -_INF):
             return np.nan
         return 0.0 if result == 0 else result
+    if decimal == "." and thousands == "," and not symbols and _PLAIN_MONEY_RE.match(s):
+        return float(s.lstrip("$€£₹").replace(",", ""))
     for sym in symbols:
         s = s.replace(sym, "")
     s = normalise_numeric_text(s)

@@ -45,11 +45,18 @@ def normalize_phone_text(value, default_cc=None):
     """One non-missing phone cell -> ``+<digits>`` / ``<digits>``, or NaN when it has none."""
     if isinstance(value, bool):
         return np.nan
-    s = _PHONE_EXT_RE.sub("", phone_text(value))
-    if sum(len(re.sub(r"\D", "", part)) >= 6 for part in _TWO_NUMBERS_RE.split(s)) > 1:
-        return np.nan  # two numbers in one cell: joining their digits makes a third one
-    s = _TRUNK_ZERO_RE.sub(r"\1", s)
-    digits = re.sub(r"\D", "", s)
+    s = phone_text(value)
+    if s.isascii() and s.isdecimal():
+        digits = s  # the usual cell: nothing to take apart
+    else:
+        s = _PHONE_EXT_RE.sub("", s)
+        if _TWO_NUMBERS_RE.search(s) and (
+            sum(len(re.sub(r"\D", "", part)) >= 6 for part in _TWO_NUMBERS_RE.split(s)) > 1
+        ):
+            return np.nan  # two numbers in one cell: joining their digits makes a third one
+        if "(" in s:
+            s = _TRUNK_ZERO_RE.sub(r"\1", s)
+        digits = re.sub(r"\D", "", s)
     if not digits:
         return np.nan
     if s.strip().startswith("+"):

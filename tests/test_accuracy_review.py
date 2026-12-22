@@ -389,6 +389,24 @@ def test_text_mapped_to_numbers_has_one_type_in_replay_and_export(rows):
     pd.testing.assert_frame_equal(*_both(recipe, pd.DataFrame({"a": ["low", "high"] * (rows // 2)}, dtype=object)))
 
 
+def test_the_shortcut_for_plain_money_agrees_with_the_full_rules(monkeypatch):
+    import random
+    import re
+
+    from cleanframe import _numparse
+
+    rng = random.Random(3)
+    cells = [
+        rng.choice(["", "$", "€", "₹"]) + ",".join(
+            [str(rng.randint(0, 1200))] + [f"{rng.randint(0, 999):03d}" for _ in range(rng.randint(0, 3))]
+        ) + rng.choice(["", ".", ".5", ".25", ".000"])
+        for _ in range(5_000)
+    ] + ["0,393.00", "$0.5", "$001", "1,23", "$1,234.5\n"]
+    quick = [repr(_numparse.parse_number_text(c)) for c in cells]
+    monkeypatch.setattr(_numparse, "_PLAIN_MONEY_RE", re.compile(r"(?!)"))
+    assert quick == [repr(_numparse.parse_number_text(c)) for c in cells]
+
+
 # -- speed ------------------------------------------------------------------------
 def test_free_text_does_not_stall_the_duplicate_scan():
     import time
