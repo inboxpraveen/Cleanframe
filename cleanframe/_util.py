@@ -11,9 +11,11 @@ bounded sampling for large columns, regex length guards, and CSV formula escapin
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
-import tempfile
+import secrets
+import stat
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -463,15 +465,39 @@ def load_yaml(text: str, *, error: type = CleanFrameError, what: str = "input"):
         raise error(f"Invalid {what} YAML: {exc}") from exc
 
 
+def _create_staging(path: Path) -> Path:
+    """A new empty file beside ``path``, with the permissions ``path`` has or would get.
+
+    An existing target keeps its mode (always writable by its owner, who is about to
+    write it). A new one gets what ``open(path, "w")`` gives: the system applies the
+    umask, which cannot be read without changing it for every thread.
+    """
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode) | stat.S_IRUSR | stat.S_IWUSR
+    except OSError:
+        mode = None
+    while True:
+        tmp = path.parent / f".cf-{secrets.token_hex(8)}{path.suffix}"
+        try:
+            os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if mode is None else 0o600))
+        except FileExistsError:
+            continue
+        if mode is not None and os.name != "nt":
+            with contextlib.suppress(OSError):  # a filesystem without permissions
+                os.chmod(tmp, mode)
+        return tmp
+
+
 @contextmanager
 def temporary_sibling(path: Path) -> Iterator[Path]:
-    """Reserve a private staging file on the target filesystem for one writer."""
+    """Reserve a staging file on the target filesystem for one writer.
+
+    It is moved over ``path``, so it carries the permissions the output should have.
+    """
     try:
-        fd, name = tempfile.mkstemp(dir=path.parent, prefix=".cf-", suffix=path.suffix)
-        os.close(fd)
+        tmp = _create_staging(path)
     except OSError as exc:
         raise OutputError(f"Could not stage output for {path}: {exc}") from exc
-    tmp = Path(name)
     try:
         yield tmp
     finally:
