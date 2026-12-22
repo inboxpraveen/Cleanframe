@@ -1162,6 +1162,9 @@ def _fail(exc: BaseException, code: int, text: str | None = None) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> int:
+    from .plugins import set_discovery
+
+    discovery = set_discovery(not getattr(args, "no_plugins", False))
     try:
         _load_cli_plugins(args)
         return args.func(args)
@@ -1203,6 +1206,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             f"  This is a bug. Re-run with --debug for a traceback, then report it at "
             f"{_ISSUE_URL}",
         )
+    finally:
+        set_discovery(discovery)
 
 
 def main(argv: list[str] | None = None) -> int:

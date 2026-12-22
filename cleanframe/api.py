@@ -12,7 +12,7 @@ import difflib
 import logging
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
@@ -33,6 +33,9 @@ from .result import CleanResult, Report, build_profile_report_object
 from .schema import Schema
 from .schema import infer_schema as _infer_schema
 from .types import Mode
+
+if TYPE_CHECKING:
+    from .llm import TokenBudget
 
 
 # ---------------------------------------------------------------------------
@@ -206,8 +209,10 @@ def _resolve_planner(
     planner: Planner | None,
     llm: Any,
     llm_exposure: str,
-    max_tokens_budget: int | None,
+    max_tokens_budget: int | TokenBudget | None,
     llm_fallback: bool = True,
+    *,
+    decide: Any = None,
 ) -> Planner:
     if planner is not None:
         if not hasattr(planner, "plan"):
@@ -220,9 +225,9 @@ def _resolve_planner(
 
     exposure = coerce_exposure(llm_exposure)  # a typo must fail even with llm=None
     if llm is None:
-        if max_tokens_budget is not None:
+        if max_tokens_budget is not None and decide is None:
             warnings.warn(
-                "CleanFrame: max_tokens_budget was ignored because no llm= was given; "
+                "CleanFrame: max_tokens_budget was ignored because no llm= or decide= was given; "
                 "planning used the deterministic rules planner, which makes no LLM calls.",
                 CleanFrameWarning,
                 stacklevel=3,
@@ -281,6 +286,18 @@ def _check_options(options: Any) -> dict[str, Any]:
     if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
         raise CleanFrameError(
             f"options['max_diff_changes'] must be a non-negative int or None, got {cap!r}."
+        )
+    seeds = options.get("category_map")
+    if seeds is not None and not (
+        isinstance(seeds, dict)
+        and all(
+            m is None or (isinstance(m, dict) and all(isinstance(v, str) for v in m.values()))
+            for m in seeds.values()
+        )
+    ):
+        raise CleanFrameError(
+            "options['category_map'] must map each column to its {spelling: category} pairs, "
+            'e.g. {"City": {"BLR": "Bangalore"}}.'
         )
     unknown = sorted(str(k) for k in options if k not in _KNOWN_OPTIONS)
     if unknown:
@@ -369,10 +386,11 @@ def clean(
     mode:
         ``"review"`` (default), ``"auto"``, or ``"strict"``.
     max_tokens_budget:
-        Cap on LLM planning tokens. Checked before the call (from a ~4 chars/token
-        estimate) and again against the usage the provider reports, so a call that
-        overshoots is rejected but may already have been billed. Ignored (with a
-        warning) when no ``llm=`` is given.
+        Cap on the tokens of every model call this run makes, for ``llm=`` or
+        ``decide=``. Checked before each call (from a ~4 chars/token estimate) and again
+        against the usage the provider reports, so a call that overshoots is rejected but
+        may already have been billed. :func:`clean_workbook` shares it between the
+        sheets. Ignored (with a warning) without ``llm=`` or ``decide=``.
     llm_exposure:
         ``"metadata"`` (default), ``"sample"`` (also sends example cell values) or
         ``"none"`` (no request at all). Validated case-insensitively on every call.
@@ -480,10 +498,10 @@ def clean(
             df, profile, issues,
             client=decision_client, schema=schema_obj, mode=mode, exposure=llm_exposure,
             decision_threshold=float(decision_threshold), max_questions=max_decisions,
-            options=options, fallback=llm_fallback,
+            options=options, fallback=llm_fallback, budget=max_tokens_budget,
         )
     the_planner = _resolve_planner(
-        planner, llm, llm_exposure, max_tokens_budget, llm_fallback=llm_fallback
+        planner, llm, llm_exposure, max_tokens_budget, llm_fallback=llm_fallback, decide=decide
     )
     recipe = plan_recipe(
         df, profile=profile, issues=issues, schema=schema_obj, mode=mode, options=options,

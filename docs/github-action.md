@@ -77,6 +77,7 @@ that would replace another matched input is rejected before writing.
 | `max-quarantined` | *(empty)* | Maximum distinct rows held per file or processed sheet |
 | `max-quarantine-rate` | *(empty)* | Maximum fraction of input rows held, from 0 to 1 |
 | `max-parse-losses` | *(empty)* | Maximum source cells lost to parse failures, including subsequent fills |
+| `max-null-increase` | *(empty)* | Maximum rise in any column's share of blank cells since the recipe was planned, from 0 to 1. Needs CleanFrame 0.9 or later and a recipe that records those shares |
 | `cleanframe-version` | *(empty)* | An exact version (`0.5.0`), a specifier (`>=0.5,<0.6`) or `latest`. Empty matches the action's ref. The minimum is `0.4.0` |
 | `python-version` | `"3.12"` | 3.10 or later. Quote it, because YAML reads `3.10` as `3.1`. Empty uses the runner's `python3`/`python` |
 | `extra-packages` | *(empty)* | Extra pip requirements: `openpyxl` (Excel), `pyarrow` (Parquet), or a [plugin](plugins.md) package |

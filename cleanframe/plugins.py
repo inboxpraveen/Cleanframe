@@ -32,8 +32,20 @@ ENTRY_POINT_GROUP = "cleanframe.plugins"
 _LOADED: set[str] = set()
 
 
+#: Off for the length of a ``--no-plugins`` run. A recipe that names an unknown op asks
+#: for discovery again, long after the command line was read.
+_discovery = True
+
+
+def set_discovery(enabled: bool) -> bool:
+    """Allow or forbid automatic discovery in this process; return the previous setting."""
+    global _discovery
+    previous, _discovery = _discovery, enabled
+    return previous
+
+
 def _disabled() -> bool:
-    return os.environ.get("CLEANFRAME_NO_PLUGINS", "").strip() not in ("", "0", "false", "False")
+    return not _discovery or os.environ.get("CLEANFRAME_NO_PLUGINS", "").strip() not in ("", "0", "false", "False")
 
 
 def _import(name: str, origin: str) -> None:

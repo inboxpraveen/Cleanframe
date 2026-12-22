@@ -98,7 +98,7 @@ environment is enough. A plugin that raises on import is reported by name:
 `Plugin 'my_pkg.cleanframe_plugin' (from entry point 'iban') failed to load: RuntimeError: …`.
 
 **Trust.** Loading a plugin runs its code, exactly like installing any Python package. Install only
-plugins you trust. Set `CLEANFRAME_NO_PLUGINS=1` (or pass `--no-plugins`) to switch off automatic discovery;
+plugins you trust. Set `CLEANFRAME_NO_PLUGINS=1` (or pass `--no-plugins`) to switch off automatic discovery, also for an op a recipe names;
 explicit `--plugin` / `load_plugins([...])` still work.
 
 ## Rules of the road

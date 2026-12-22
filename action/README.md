@@ -86,6 +86,7 @@ cleanframe clean data/incoming/sample.csv --recipe recipes/customer.recipe.yaml
 | `max-quarantined` | *(empty)* | Maximum distinct rows held per file or processed sheet |
 | `max-quarantine-rate` | *(empty)* | Maximum fraction of input rows held, from 0 to 1 |
 | `max-parse-losses` | *(empty)* | Maximum source cells lost to parse failures, including subsequent fills |
+| `max-null-increase` | *(empty)* | Maximum rise in any column's share of blank cells since the recipe was planned, from 0 to 1 (`0.1` lets a column go from 2% to 12% blank). Needs CleanFrame 0.9 or later. A recipe planned by an older version records no shares, so the file fails with exit `1` until you run `cleanframe suggest FILE --recipe R --update --accept null_rate_change` and commit the result |
 | `cleanframe-version` | *(empty)* | The CleanFrame to install: an exact version (`0.5.0`), a PEP 440 specifier (`>=0.5,<0.6`) or `latest`. When empty, the action installs the CleanFrame that matches its own ref (see [Versioning](#versioning)). Must be `0.4.0` or later |
 | `python-version` | `"3.12"` | Python for the action's environment (3.10 or later). Quote it: YAML reads `3.10` as `3.1`. Empty uses `python3`/`python` from `PATH`, for self-hosted runners without `actions/setup-python` |
 | `extra-packages` | *(empty)* | Extra pip requirements installed next to CleanFrame, separated by spaces or newlines. Use `openpyxl` for Excel, `pyarrow` for Parquet, or your [plugin](#custom-ops-plugins) package |
@@ -284,7 +285,8 @@ The action needs CleanFrame 0.4.0 or later, the first release where every
   is started with an argument list, never through a shell.
 - **The repository's code is not executed.** CleanFrame runs from its console script in
   an isolated virtual environment. It does not run as `python -m`, which would put the
-  checked-out repository first on `sys.path`. Recipes are YAML read with a safe loader,
+  checked-out repository first on `sys.path`, and the install step runs Python in isolated
+  mode (`-I`) for the same reason. Recipes are YAML read with a safe loader,
   so a pull request's data files and recipes are treated as data, not code. The
   exception is a plugin you opt into with `extra-packages` or `CLEANFRAME_PLUGINS`.
 - **Data-derived text cannot drive the runner.** Column names and messages are

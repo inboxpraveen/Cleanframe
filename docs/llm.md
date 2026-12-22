@@ -71,7 +71,7 @@ the same sample), then rewritten:
 | `phone` | `+XXXXXXXXXX` — one `X` per digit, minimum 10 |
 | `integer`, `float`, `currency`, `unit`, `id` | A structural sketch (`9,99,999`) |
 | Anything longer than 24 characters | A structural sketch |
-| Short category / text values (≤ 24 chars) | **Verbatim** |
+| Short category / text values (≤ 24 chars) | **Verbatim**, except emails and phone numbers of ten or more digits inside them |
 
 So `sample` is *partly* redacted, not anonymised: emails and phone numbers are
 replaced and long strings become patterns, but short category and text values —
@@ -80,6 +80,10 @@ the provider exactly as they appear in your data. There is no interactive
 approval step; choosing `sample` **is** the opt-in, and the run warns which columns
 send values. Do not use it on columns you
 are not willing to send off-machine.
+
+Under `metadata`, the target schema's `allowed_values` are sent as a count, and a file that
+seems to have no header row is not sent at all, because its first data row would travel as
+column names. The run warns and plans with the rules instead.
 
 ## Failure handling
 
@@ -137,7 +141,8 @@ model that renames `Email` to `email` but validates `Email` would lose the check
 points such a reference at the renamed column and lists the change in
 `recipe.meta["llm_renamed_refs"]`. The prompt lists each op with the only parameters it
 accepts, so a model has less reason to invent one; a step it still gets wrong is dropped
-and listed in `recipe.meta["llm_dropped"]`.
+whole and listed in `recipe.meta["llm_dropped"]`. So is anything outside `columns`, `dedup`,
+`frame_ops` and `validate`: a model cannot set which rows are read or replace the fingerprint.
 
 ## Providers
 
@@ -166,7 +171,8 @@ result = cf.clean(df, llm=MyClient(), mode="review")
 cf.clean(df, llm="openai/gpt-4o", max_tokens_budget=10_000)
 ```
 
-The budget caps prompt plus answer. Before the request the prompt is estimated
+The budget caps prompt plus answer of every model call in the run: `llm=`, `decide=`, all
+sheets of a workbook, and replies that could not be used. Before the request the prompt is estimated
 (~4 chars/token) and the answer's output cap is lowered to what the budget has left, so
 the provider itself stops the model at the budget; if the prompt alone leaves less than
 1,024 tokens for the answer, the call is refused before it is made. Afterwards the usage
@@ -175,4 +181,4 @@ estimate can undercount non-Latin text — so set the budget with headroom. Eith
 going over the budget raises `BudgetExceeded`, which is an `LLMError` — so it falls back
 to rules, or raises, per `llm_fallback`. A reasoning model needs room to think: a budget
 of a few thousand tokens can leave it no room to answer. Passing `max_tokens_budget`
-without `llm=` warns that it was ignored.
+without `llm=` or `decide=` warns that it was ignored.

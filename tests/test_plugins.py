@@ -147,3 +147,33 @@ def test_a_broken_plugin_names_itself(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(tmp_path))
     with pytest.raises(cf.CleanFrameError, match="broken_cf_plugin.*boom"):
         cf.load_plugins(["broken_cf_plugin"], discover=False)
+
+
+@pytest.mark.parametrize("flag,code", [([], 0), (["--no-plugins"], 1)])
+def test_no_plugins_also_covers_a_recipe_that_names_an_unknown_op(plugin, tmp_path, monkeypatch, flag, code):
+    from cleanframe.cli import main
+
+    monkeypatch.setenv("CLEANFRAME_PLUGINS", "iban_demo_plugin")
+    (tmp_path / "in.csv").write_text("iban\nde89 3704\n", encoding="utf-8")
+    (tmp_path / "r.yaml").write_text(RECIPE, encoding="utf-8")
+    args = ["apply", str(tmp_path / "in.csv"), "--recipe", str(tmp_path / "r.yaml"), "--dry-run"]
+    assert main([*args, *flag]) == code
+    assert ("iban_demo_plugin" in sys.modules) is (code == 0)
+    # The flag lasts for that run only: a later replay in this process discovers again.
+    cf.Recipe.load(tmp_path / "r.yaml")
+
+
+def test_mcp_no_plugins_lasts_while_the_server_runs(plugin, monkeypatch):
+    from cleanframe import mcp_server
+
+    monkeypatch.setenv("CLEANFRAME_PLUGINS", "iban_demo_plugin")
+
+    def serve(_plugins, *, discover):
+        assert discover is False
+        with pytest.raises(cf.CleanFrameError, match="Unknown op"):
+            cf.Recipe.from_yaml(RECIPE)
+        return 0
+
+    monkeypatch.setattr(mcp_server, "serve", serve)
+    assert mcp_server.main(["--no-plugins"]) == 0
+    cf.Recipe.from_yaml(RECIPE)

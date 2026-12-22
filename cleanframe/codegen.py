@@ -18,6 +18,7 @@ function, so only the cleaned output is reproduced.
 
 from __future__ import annotations
 
+import ast
 import keyword
 import re
 from collections.abc import Callable
@@ -768,7 +769,22 @@ def generate_code(
         _HELPERS,
         _plugin_helpers(recipe),
     ]
-    return "\n".join([_DOC_AND_IMPORTS, *lines, *banner, *helpers, ""])
+    source = "\n".join([_DOC_AND_IMPORTS, *lines, *banner, *helpers, ""])
+    if func_name != "clean" and func_name in _names_used(source):
+        raise CleanFrameError(
+            f"func_name {func_name!r} is a name the generated module uses itself. Choose another."
+        )
+    return source
+
+
+def _names_used(source: str) -> set[str]:
+    """Names the module reads or imports; a function called like one of them would break it."""
+    tree = ast.parse(source)
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.asname or alias.name for alias in node.names)
+    return names
 
 
 __all__ = ["generate_code"]

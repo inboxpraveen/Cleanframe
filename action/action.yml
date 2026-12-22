@@ -60,6 +60,12 @@ inputs:
     description: Maximum cells lost to parse errors, even if subsequently filled.
     required: false
     default: ""
+  max-null-increase:
+    description: >-
+      Maximum rise in any column's share of blank cells since the recipe was planned, from
+      0 to 1. Needs CleanFrame 0.9 or later and a recipe that records those shares.
+    required: false
+    default: ""
   cleanframe-version:
     description: >-
       CleanFrame to install: a version (0.5.0), a PEP 440 specifier (>=0.5,<0.6) or
@@ -150,6 +156,7 @@ runs:
         CF_MAX_QUARANTINED: ${{ inputs.max-quarantined }}
         CF_MAX_QUARANTINE_RATE: ${{ inputs.max-quarantine-rate }}
         CF_MAX_PARSE_LOSSES: ${{ inputs.max-parse-losses }}
+        CF_MAX_NULL_INCREASE: ${{ inputs.max-null-increase }}
       run: |
         set -euo pipefail
         "$CF_PYTHON" "$GITHUB_ACTION_PATH/summary.py" run

@@ -22,7 +22,7 @@ Profile, plan, and clean.
 | `mode` | `"review"` \| `"auto"` \| `"strict"` | `"review"` | |
 | `options` | `dict` \| `None` | `None` | Detector knobs + `max_diff_changes` |
 | `planner` | Planner \| `None` | `None` | Custom planner object with a `.plan()` method |
-| `max_tokens_budget` | int \| None | `None` | Hard LLM token cap |
+| `max_tokens_budget` | int \| None | `None` | Token cap for all model calls of the run (`llm=` and `decide=`, every sheet of a workbook) |
 | `llm_exposure` | `"metadata"` \| `"sample"` \| `"none"` | `"metadata"` | What the model may see |
 | `llm_fallback` | `bool` | `True` | `False` raises instead of degrading to the rules planner when an LLM or decision call fails |
 | `decide` | `None` \| spec \| client | `None` | Decision backend for judgment calls: `"typesafe/jev-latest"`, `"openrouter/typesafe/jev-1.14"`, `"openrouter/liquid/d1-ultra"`, `"systemone/<model>"`, `"rules"`, an LLM spec, or an object with `.decide()`. Not combinable with `llm=`. See [Decision models](decisions.md) |
@@ -151,6 +151,7 @@ fixed, report = cf.suggest_update(
 | `dtype_change` | Expects the new type as well as the old one |
 | `blank_column` | Allows the column to be entirely blank |
 | `null_rate_change` | Records the new share of blanks |
+| `format_drift` | Records dates the recipe cannot parse (`TBD`, `31/02/2024`) as known. They stay unparsed |
 | `unmapped_spelling` | Adds the new spellings to `normalize_values` |
 
 Nothing outside `accept` is approved: the rest stays in `patched.meta["unresolved_drift"]` and keeps stopping replay.

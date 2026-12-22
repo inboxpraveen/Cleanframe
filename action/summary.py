@@ -60,6 +60,8 @@ MIN_CLEANFRAME = (0, 4, 0)
 RESULTS_SCHEMA = "cleanframe-action-results/1"
 MODES = ("review", "auto", "strict")
 ON_DRIFT_CHOICES = ("error", "warn")
+#: Quality limits given as a share; the others are counts.
+FRACTION_LIMITS = frozenset({"max-quarantine-rate", "max-null-increase"})
 #: Excel inputs are written back as .xlsx: a workbook recipe always emits a
 #: workbook, and pandas can no longer write the legacy .xls format.
 EXCEL_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xls"})
@@ -337,9 +339,11 @@ def cmd_install(env: Mapping[str, str]) -> int:
         return EXIT_USAGE
     extras = split_packages(env.get("CF_EXTRA_PACKAGES", ""))
 
+    # -I keeps the working directory, the repository under test, off sys.path. Without it
+    # a pull request's own venv.py, pip.py or logging.py would run here.
     venv_dir = Path(tempfile.mkdtemp(prefix="cleanframe-venv-", dir=_runner_temp()))
     print(f"Installing CleanFrame from {source}")
-    if _run_grouped("Create an isolated virtual environment", [sys.executable, "-m", "venv", str(venv_dir)]):
+    if _run_grouped("Create an isolated virtual environment", [sys.executable, "-I", "-m", "venv", str(venv_dir)]):
         _annotate(
             "error",
             f"could not create a virtual environment with {sys.executable} "
@@ -349,7 +353,7 @@ def cmd_install(env: Mapping[str, str]) -> int:
         return EXIT_ERROR
     python = venv_python(venv_dir)
     pip = [
-        str(python), "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+        str(python), "-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
         "--progress-bar", "off", requirement, *extras,
     ]
     if _run_grouped(f"pip install {requirement} {' '.join(extras)}".strip(), pip):
@@ -451,18 +455,19 @@ def read_run_config(env: Mapping[str, str]) -> tuple[RunConfig, list[str]]:
         ("max-quarantined", "CF_MAX_QUARANTINED"),
         ("max-quarantine-rate", "CF_MAX_QUARANTINE_RATE"),
         ("max-parse-losses", "CF_MAX_PARSE_LOSSES"),
+        ("max-null-increase", "CF_MAX_NULL_INCREASE"),
     ):
         raw = env.get(variable, "").strip()
         if not raw:
             continue
         try:
-            valid = 0 <= float(raw) <= 1 if key == "max-quarantine-rate" else int(raw) >= 0
+            valid = 0 <= float(raw) <= 1 if key in FRACTION_LIMITS else int(raw) >= 0
         except ValueError:
             valid = False
         if valid:
             limits[key] = raw
         else:
-            expected = "a fraction from 0 to 1" if key == "max-quarantine-rate" else "a nonnegative integer"
+            expected = "a fraction from 0 to 1" if key in FRACTION_LIMITS else "a nonnegative integer"
             errors.append(f"{key} must be {expected}, got {raw!r}.")
     config = RunConfig(
         patterns=patterns, recipe=recipe, out_dir=out_dir, mode=mode,
@@ -490,7 +495,10 @@ def expand_patterns(patterns: Sequence[str]) -> list[Target]:
     targets: list[Target] = []
     seen: set[str] = set()
     for pattern in patterns:
-        matches = sorted(m for m in glob.glob(pattern, recursive=True) if os.path.isfile(m))
+        if os.path.isfile(pattern):
+            matches = [pattern]  # a real name such as report[1].csv, not a character class
+        else:
+            matches = sorted(m for m in glob.glob(pattern, recursive=True) if os.path.isfile(m))
         if not matches:
             targets.append(
                 Target(

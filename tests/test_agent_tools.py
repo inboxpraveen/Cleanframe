@@ -369,6 +369,18 @@ def test_check_drift_reports_and_drafts_a_patch_without_touching_the_recipe(work
     assert work["recipe"].read_bytes() == before
 
 
+def test_check_drift_reports_a_blank_jump_but_offers_no_way_to_accept_it(tmp_path):
+    import inspect
+
+    full = pd.DataFrame({"name": [f"n{i}" for i in range(40)], "qty": range(40)})
+    cf.clean(full).recipe.save(tmp_path / "r.yaml")
+    full.assign(name=full["name"].where(full.index >= 20)).to_csv(tmp_path / "feb.csv", index=False)
+    res = _ok(at.check_drift(str(tmp_path / "feb.csv"), str(tmp_path / "r.yaml")))
+    assert "null_rate_change" in json.dumps(res["drift"])
+    # Adopting drift is a person's decision, made through `cleanframe suggest --accept`.
+    assert list(inspect.signature(at.check_drift).parameters) == ["path", "recipe", "patched_recipe_out"]
+
+
 def test_check_drift_without_fingerprint_is_not_checked_not_clean(work):
     recipe = cf.Recipe.load(work["recipe"])
     recipe.source_fingerprint = None

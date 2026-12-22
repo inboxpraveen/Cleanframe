@@ -17,7 +17,7 @@ Accepted by every subcommand:
 | `--verbose`, `-v` | Print the run log: skipped columns, quarantine reasons, values an op could not parse (emitted by `clean` and `apply`), and turn on the library's `logging` output at INFO |
 | `--json` | Print **one** machine-readable JSON summary on stdout; every human-readable line moves to stderr (see [`--json`](#--json-run-summary)) |
 | `--plugin MODULE` | Import `MODULE` first so its custom ops/detectors are available (repeatable) |
-| `--no-plugins` | Do not auto-load installed `cleanframe.plugins` entry points or `CLEANFRAME_PLUGINS` |
+| `--no-plugins` | Do not auto-load installed `cleanframe.plugins` entry points or `CLEANFRAME_PLUGINS`, also when a recipe names an unknown op |
 | `--debug` | Print a traceback on an internal error instead of a one-line message; the `CLEANFRAME_DEBUG=1` environment variable does the same |
 | `--help`, `-h` | Show usage |
 
@@ -120,7 +120,7 @@ cleanframe clean examples/messy_customers.csv \
 | `--quarantine PATH` | Write quarantined rows to this file |
 | `--schema PATH` | Target schema YAML |
 | `--llm provider/model` | LLM planner, e.g. `anthropic/claude-sonnet-4-6`, `openrouter/anthropic/claude-sonnet-4`, `groq/llama-3.3-70b-versatile` |
-| `--max-tokens N` | LLM token budget cap |
+| `--max-tokens N` | Token cap for all `--llm` and `--decide` calls of the run |
 | `--llm-exposure none\|metadata\|sample` | What the LLM may see (default: `metadata`, which excludes raw cells) |
 | `--no-llm-fallback` | Fail instead of degrading to the rules planner when an LLM or decision call fails |
 | `--decide SPEC` | Decision backend for the judgment calls rules leave open: `typesafe/jev-latest`, `openrouter/typesafe/jev-1.14`, `openrouter/liquid/d1-ultra`, `systemone/MODEL`, `rules`, or any `--llm` spec (see [Decision models](decisions.md)). Category questions need `--llm-exposure sample` |
@@ -184,7 +184,7 @@ cleanframe suggest new.csv --recipe customer.recipe.yaml --update --accept new_c
 | `--update` | Write a patched recipe |
 | `--out PATH`, `-o` | Where to write the patched recipe (default: `<recipe>.patched.yaml`) |
 | `--in-place` | With `--update`, overwrite the recipe file |
-| `--accept KIND[:COLUMN]` | With `--update`, approve a finding and repair the recipe for it. Repeatable. Kinds: `new_column`, `missing_column`, `dtype_change`, `blank_column`, `null_rate_change`, `unmapped_spelling` ([what each does](api-reference.md#cfsuggest_updatedata-recipe--acceptnone-renamesnone-outnone-kwargs--recipe-driftreport)) |
+| `--accept KIND[:COLUMN]` | With `--update`, approve a finding and repair the recipe for it. Repeatable. Kinds: `new_column`, `missing_column`, `dtype_change`, `blank_column`, `null_rate_change`, `format_drift`, `unmapped_spelling` ([what each does](api-reference.md#cfsuggest_updatedata-recipe--acceptnone-renamesnone-outnone-kwargs--recipe-driftreport)) |
 | `--rename OLD=NEW` | With `--update`, say which new column replaces a missing one. Repeatable |
 
 Also takes the selection flags.

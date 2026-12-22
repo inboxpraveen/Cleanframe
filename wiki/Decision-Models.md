@@ -70,6 +70,10 @@ Liquid AI's d1 models (`liquid/d1-...`) to the System One route; every other
 through `systemone/<vendor>/<model>` with `SYSTEMONE_BASE_URL=https://openrouter.ai/api`
 and `SYSTEMONE_API_KEY` set to your OpenRouter key.
 
+The backend URL must be a plain address without credentials, and redirects are refused so the
+key is never passed on. A request that was delivered but not answered is not sent again.
+Probabilities that add up to less than 1 are used as they are: `{"yes": 0.6}` means 0.6.
+
 d1-ultra reads at most 32,768 tokens per request (Jev: 262,144). A request holds at most
 8 questions, so it fits for typical files; a schema question over a file with hundreds of
 unmatched columns is the case to watch. A request the backend refuses takes the usual

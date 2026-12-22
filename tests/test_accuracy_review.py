@@ -332,6 +332,16 @@ def test_exported_code_matches_the_executor(op, values):
     pd.testing.assert_frame_equal(namespace["clean"](df), out)
 
 
+@pytest.mark.parametrize("name", ["pd", "re", "str", "parse_number_text", "df"])
+def test_an_export_cannot_be_named_like_something_it_uses(name):
+    recipe = cf.Recipe.from_dict({"columns": {"a": {"ops": ["parse_number"]}}})
+    with pytest.raises(cf.CleanFrameError, match="uses itself"):
+        cf.generate_code(recipe, func_name=name)
+    namespace: dict = {}
+    exec(cf.generate_code(recipe, func_name="clean_orders"), namespace)
+    assert namespace["clean_orders"](pd.DataFrame({"a": ["$5"]}))["a"].tolist() == [5.0]
+
+
 # -- speed ------------------------------------------------------------------------
 def test_free_text_does_not_stall_the_duplicate_scan():
     import time

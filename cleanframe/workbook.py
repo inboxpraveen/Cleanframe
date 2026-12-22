@@ -319,10 +319,14 @@ def clean_workbook(
 
     ``sheets`` limits which tabs are cleaned; the rest are kept verbatim for write-back.
     ``text=True`` reads every cell of every sheet verbatim and records that in each
-    sheet's recipe, so :func:`apply_workbook` replays the same read.
+    sheet's recipe, so :func:`apply_workbook` replays the same read. ``max_tokens_budget``
+    caps the model calls of all sheets together.
     """
     from .api import clean
+    from .llm import TokenBudget
 
+    # One budget for the run, not one per sheet.
+    budget = TokenBudget.of(clean_kwargs.pop("max_tokens_budget", None))
     frames, order, source = _load_all_sheets(data, text=text)
     selected = _sheet_selection(sheets) or order
     missing = [s for s in selected if s not in frames]
@@ -343,6 +347,7 @@ def clean_workbook(
                 options=options,
                 text=text,
                 source=f"{source}#{name}" if source else name,
+                max_tokens_budget=budget,  # type: ignore[arg-type]  # shared, see above
                 **clean_kwargs,
             )
         else:
