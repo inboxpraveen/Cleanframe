@@ -28,8 +28,9 @@ because the old value was wrong: see "Check before upgrading".
   holding two numbers.
 - `cast: int` is exact for `Decimal` and NumPy integers above 2^53.
 - Whole numbers above 2^53 in a column with blanks are read as `Int64` instead of a rounded
-  float. CSV floats are read to the last digit; before pandas 3.1 its default parser is off by one there
-  for some values.
+  float. CSV floats are read to the last digit; before version 3.1, pandas' default parser
+  is off by one there for some values.
+- `cast: bool` keeps the values of a 1/0 column that has a blank. It made them all missing.
 - Output named `.xlsm` is refused, and a cleaned workbook must be named `.xlsx`: the bytes
   written were never a valid `.xlsm`, `.csv` or anything else.
 
@@ -107,7 +108,6 @@ because the old value was wrong: see "Check before upgrading".
 - One column of a large CSV could come back part numbers, part text.
 - Trailing delimiters are accepted on any CSV row, not only from the first one.
 - JSON output no longer turns `1.23e-12` into `0.0`.
-- `cast: bool` lost every value of a 1/0 column that has a blank.
 - On pandas 3, `on_fail: null` failed on a true/false column, and an `in […]` check failed on
   an all-blank text column.
 - `on_fail: null` and exported code no longer round large IDs, and exported
