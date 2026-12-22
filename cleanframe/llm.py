@@ -951,6 +951,58 @@ def _point_at_output_names(recipe: Recipe) -> None:
         recipe.meta["llm_renamed_refs"] = changed
 
 
+#: Parameters that say how a column's values are written. Everything else is a choice.
+_NOTATION = {
+    "parse_date": ("formats", "dayfirst", "yearfirst"),
+    "parse_number": ("decimal", "thousands", "symbols"),
+}
+_NOTATION_ROWS = 20_000
+
+
+def _use_detected_notation(recipe: Recipe, df: pd.DataFrame, issues: Issues) -> list[str]:
+    """Correct a model's date formats and number separators where they lose values.
+
+    The model sees patterns such as ``99/99/9999``, not which half goes above 12. The
+    detectors read the values, on this machine. Where the model's step parses fewer of
+    them than the detector's, the detector's notation is used. Returns what was changed.
+    """
+    from .ops import apply_column_op
+    from .types import Op
+
+    detected = {
+        (issue.column, op.name): op
+        for issue in issues if issue.proposal is not None
+        for op in issue.proposal.ops if op.name in _NOTATION
+    }
+    changed: list[str] = []
+    for col in recipe.columns:
+        for at, op in enumerate(col.ops):
+            known = detected.get((col.source, op.name))
+            if known is None or col.source not in df.columns:
+                continue
+            names = _NOTATION[op.name]
+            better = Op(op.name, {
+                **{k: v for k, v in op.params.items() if k not in names},
+                **{k: v for k, v in known.params.items() if k in names},
+            })
+            if better.params == op.params:
+                continue
+            sample = df[col.source].dropna().drop_duplicates().head(_NOTATION_ROWS)
+            try:
+                for earlier in col.ops[:at]:
+                    sample = apply_column_op(earlier, sample).series
+                kept, possible = (
+                    int(apply_column_op(step, sample).series.notna().sum()) for step in (op, better)
+                )
+            except Exception as exc:  # noqa: BLE001 - the dry run reports a step that cannot run
+                logger.debug("could not compare %s on a model-written plan: %s", op.name, exc)
+                continue
+            if possible > kept:
+                col.ops[at] = better
+                changed.append(f"{op.name} on {col.source}")
+    return changed
+
+
 def _finalize_llm_recipe(recipe: Recipe, *, mode: Mode) -> Recipe:
     """Canonicalise op order and strip ops an LLM plan may never contain.
 
@@ -1403,6 +1455,16 @@ class LLMPlanner:
             warnings.warn(
                 f"CleanFrame: the model proposed no changes, although {fixable} issue(s) with a "
                 "known fix were detected. Check the plan, or plan without llm=.",
+                CleanFrameWarning,
+                stacklevel=2,
+            )
+        corrected = _use_detected_notation(recipe, df, issues)
+        if corrected:
+            recipe.meta["llm_corrected"] = corrected
+            warnings.warn(
+                "CleanFrame: the model's plan would have lost values it cannot see, so these "
+                f"steps now read them as the file writes them: {'; '.join(corrected)}. "
+                "See recipe.meta['llm_corrected'].",
                 CleanFrameWarning,
                 stacklevel=2,
             )

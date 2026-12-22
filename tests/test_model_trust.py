@@ -619,3 +619,29 @@ def test_a_malformed_category_map_is_a_clean_error(bad):
 
 def test_answers_keep_their_documented_shape():
     assert Answer("noul", {"yes": 0.6, "no": 0.0}).decision() == ("yes", 0.6)
+
+
+# -- how values are written is read from the data, not guessed by the model ---
+@pytest.mark.parametrize("cells, step, expected", [
+    (["05/01/2024", "13/01/2024", "28/01/2024"], {"parse_date": {"formats": ["%m/%d/%Y"]}},
+     ["2024-01-05", "2024-01-13", "2024-01-28"]),
+    (["2024-01-05", "13/02/2024", "7 Mar 2024"], {"parse_date": {"formats": ["%d/%m/%Y"], "dayfirst": True}},
+     ["2024-01-05", "2024-02-13", "2024-03-07"]),
+    (["1.234,56 €", "7,25 €", "12.000,00 €"], {"parse_number": {"decimal": "."}}, [1234.56, 7.25, 12000.0]),
+])
+def test_a_model_cannot_lose_values_the_detectors_can_read(cells, step, expected):
+    frame = pd.DataFrame({"when": cells * 10})
+    reply = {"version": 1, "columns": {"when": {"ops": [step]}}}
+    with pytest.warns(cf.CleanFrameWarning, match="as the file writes them"):
+        result = cf.clean(frame, llm=Fake(reply))
+    assert result.dataframe.iloc[:3, 0].tolist() == expected
+    assert result.recipe.meta["llm_corrected"] == [f"{next(iter(step))} on when"]
+    assert cf.Recipe.from_yaml(result.recipe.to_yaml()).meta["llm_corrected"]
+
+
+def test_a_model_step_that_reads_everything_is_left_alone():
+    frame = pd.DataFrame({"when": ["05/01/2024", "06/02/2024", "07/03/2024"] * 10})
+    step = {"parse_date": {"formats": ["%m/%d/%Y"], "output": "%d.%m.%Y"}}
+    result = cf.clean(frame, llm=Fake({"version": 1, "columns": {"when": {"ops": [step]}}}))
+    assert "llm_corrected" not in result.recipe.meta
+    assert result.recipe.columns[0].ops[0].params["formats"] == ["%m/%d/%Y"]

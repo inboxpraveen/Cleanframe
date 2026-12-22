@@ -91,6 +91,9 @@ because the old value was wrong: see "Check before upgrading".
 - The near-duplicate scan of a column of long text took 20 s and more for 200 rows.
 - Exported code matches replay for `to_na` with no tokens or exact case, for mixed text
   and number columns, and for missing phone numbers in text dtypes.
+- A model sees patterns, not values, and could guess the wrong day/month order or miss a date
+  format. Where its `parse_date` or `parse_number` step would lose values that the detected
+  formats read, the detected formats are used and listed in `recipe.meta["llm_corrected"]`.
 - A model's reply can no longer limit the rows replay reads or replace the drift
   fingerprint, and a step with a parameter that does not exist is dropped instead of
   running with defaults.

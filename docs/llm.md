@@ -136,6 +136,11 @@ with `on_fail: drop` or `null` are downgraded to `quarantine`. Anything removed 
 and is listed in `recipe.meta["llm_blocked_ops"]` (e.g. `["fill_na on Amount"]`);
 add the step to the recipe yourself if you want it.
 
+The model sees patterns, not values, so it can guess the wrong day/month order or miss a date
+format. The detectors read the values on your machine: where the model's `parse_date` or
+`parse_number` step would lose values the detected formats can read, CleanFrame uses the detected
+formats, warns, and lists the step in `recipe.meta["llm_corrected"]`.
+
 Validations and `dedup` run after renames, so they name a column by its output name. A
 model that renames `Email` to `email` but validates `Email` would lose the check; CleanFrame
 points such a reference at the renamed column and lists the change in
