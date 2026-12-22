@@ -7,6 +7,8 @@ raises on purpose without also swallowing unrelated bugs.
 
 from __future__ import annotations
 
+from typing import Any
+
 
 class CleanFrameError(Exception):
     """Base class for all errors raised deliberately by CleanFrame."""
@@ -56,6 +58,13 @@ class SchemaError(CleanFrameError):
 class LLMError(CleanFrameError):
     """The LLM planner could not produce a valid recipe (misconfigured, no key,
     budget exceeded, or invalid output)."""
+
+    #: The reply (or its token counts) that a failed call was billed for, if there was one.
+    usage: Any = None
+
+
+class RequestNotSent(LLMError):
+    """A model call was refused on this machine: nothing was sent and nothing is billed."""
 
 
 class BudgetExceeded(LLMError):
