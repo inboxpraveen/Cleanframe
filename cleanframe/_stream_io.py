@@ -20,7 +20,7 @@ import io
 import json
 import os
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
 from typing import IO, Any
 
@@ -151,6 +151,46 @@ def arrow_to_pandas(table: Any) -> pd.DataFrame:
     return index_as_columns(arrow_table_to_pandas(table))
 
 
+def _int_extremes(column: Any) -> tuple[int, int] | None:
+    """Lowest and highest value of an Arrow integer column, or ``None`` for any other."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if not pa.types.is_integer(column.type) or column.type.bit_width != 64:
+        return None
+    found = pc.min_max(column).as_py()
+    return None if found["min"] is None else (found["min"], found["max"])
+
+
+def _needs_exact(low: int, high: int) -> bool:
+    """Whether a float64 would round a value here and an ``Int64`` can hold them all."""
+    return (high >= 2**53 or low <= -(2**53)) and high < 2**63
+
+
+def _arrow_int64(column: Any) -> pd.Series:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    column = column.cast(pa.int64())
+    values = pc.fill_null(column, 0).to_numpy()
+    return pd.Series(pd.arrays.IntegerArray(np.array(values, dtype="int64"), pc.is_null(column).to_numpy()))
+
+
+def exact_ints(frame: pd.DataFrame, table: Any) -> pd.DataFrame:
+    """``frame`` with the integer columns that a null turned to float, and rounded, as ``Int64``.
+
+    ``table`` holds the same rows before conversion. Columns whose values all fit a
+    float64 exactly keep the float64 pandas gives them.
+    """
+    for name in table.column_names:
+        if name in frame.columns and str(frame[name].dtype) == "float64":
+            column = table.column(name)
+            extremes = _int_extremes(column) if column.null_count else None
+            if extremes is not None and _needs_exact(*extremes):
+                frame[name] = _arrow_int64(column).set_axis(frame.index)
+    return frame
+
+
 # ---------------------------------------------------------------------------
 # Readers
 # ---------------------------------------------------------------------------
@@ -212,6 +252,8 @@ class TypedSource:
         self._casts: dict[str, Any] = {}
         self._scanned = False
         self._rows_seen = 0
+        #: Per 64-bit integer column of a Parquet/Arrow file: lowest and highest value.
+        self._ranges: dict[str, tuple[int, int]] = {}
 
     # -- raw chunks ----------------------------------------------------------
     def _raw_frames(self) -> Iterator[pd.DataFrame]:
@@ -252,7 +294,7 @@ class TypedSource:
             for batch in parquet.iter_batches(
                 batch_size=self.chunksize, columns=self.columns, use_pandas_metadata=True
             ):
-                frame = with_range_indexes(arrow_to_pandas(pa.Table.from_batches([batch])), ranges, offset)
+                frame = with_range_indexes(self._to_pandas(pa.Table.from_batches([batch])), ranges, offset)
                 offset += batch.num_rows
                 yield self._select(frame)
 
@@ -277,7 +319,7 @@ class TypedSource:
 
             def convert(batches: list[Any]) -> pd.DataFrame:
                 nonlocal offset
-                frame = with_range_indexes(arrow_to_pandas(pa.Table.from_batches(batches)), ranges, offset)
+                frame = with_range_indexes(self._to_pandas(pa.Table.from_batches(batches)), ranges, offset)
                 offset += sum(b.num_rows for b in batches)
                 return self._select(frame)
 
@@ -298,6 +340,21 @@ class TypedSource:
                 yield convert(pending)
             elif not seen_batch:
                 yield self._select(arrow_to_pandas(schema.empty_table()))
+
+    def _to_pandas(self, table: Any) -> pd.DataFrame:
+        """Convert one chunk, keeping the integers that a whole-file read keeps exact."""
+        frame = arrow_to_pandas(table)
+        for name in table.column_names:
+            if name not in frame.columns:
+                continue
+            if not self._scanned:
+                found = _int_extremes(table.column(name))
+                if found is not None:
+                    low, high = self._ranges.get(name, found)
+                    self._ranges[name] = (min(low, found[0]), max(high, found[1]))
+            elif self._casts.get(name) == "Int64" and str(frame[name].dtype) == "float64":
+                frame[name] = _arrow_int64(table.column(name)).set_axis(frame.index)
+        return frame
 
     def _select(self, frame: pd.DataFrame) -> pd.DataFrame:
         frame = frame.reset_index(drop=True)
@@ -409,6 +466,10 @@ class TypedSource:
 
     def _columnar_plan(self) -> None:
         for name, seen in self._dtypes.items():
+            # An integer column with a null somewhere, holding a value a float rounds.
+            if "float64" in seen and name in self._ranges and _needs_exact(*self._ranges[name]):
+                self._casts[name] = "Int64"
+                continue
             if len(seen) == 1:
                 if next(iter(seen)) == "category":
                     self._casts[name] = self._whole_category(name)
@@ -495,7 +556,7 @@ class TypedSource:
                 frame[name] = frame[name].astype(target)
         return frame
 
-    def frames(self) -> Iterator[pd.DataFrame]:
+    def frames(self) -> Generator[pd.DataFrame, None, None]:
         """Pass 2+: the selected rows, typed as a whole-file read types them."""
         if not self._scanned:
             raise RuntimeError("scan() must finish before frames()")

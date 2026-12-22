@@ -172,6 +172,7 @@ def detect_drift(df: pd.DataFrame, recipe: Recipe, *, source: str | None = None)
         {str(c): str(df[c].dtype) for c in df.columns},
         {str(c): blank_count(df[c]) for c in df.columns},
         len(df),
+        {c for c in planned_int64(recipe) if c in actual_cols and has_fraction(df[c])},
     )
 
     # -- content fingerprint (row_count / hash_sample) ------------------
@@ -209,6 +210,20 @@ def null_baseline(fp: dict) -> dict[str, float] | None:
     return out
 
 
+def planned_int64(recipe: Recipe) -> set[str]:
+    """Source columns whose recorded type is the nullable ``Int64``."""
+    dtypes = (recipe.source_fingerprint or {}).get("dtypes") or {}
+    return {str(c) for c, dtype in dtypes.items() if str(dtype) == "Int64"}
+
+
+def has_fraction(series: pd.Series) -> bool:
+    """Whether a float column holds a value that is not a whole number."""
+    if not pd.api.types.is_float_dtype(series.dtype):
+        return False
+    values = series.dropna()
+    return bool((values % 1 != 0).any())
+
+
 def add_shape_findings(
     report: DriftReport,
     fp: dict,
@@ -216,6 +231,7 @@ def add_shape_findings(
     actual: dict[str, str],
     blanks: dict[str, int],
     rows: int,
+    fractional: set[str],
 ) -> None:
     """Compare column types and shares of blanks with the plan (whole and streamed replay).
 
@@ -223,6 +239,10 @@ def add_shape_findings(
     records its shares of blanks, two more things are known: a column that is entirely
     blank has no type to compare (a CSV reads it as float), and whole numbers in a
     column planned as decimals are the same values, not a new type.
+
+    A CSV column of whole numbers with blanks is float64, or ``Int64`` when a float
+    would round one of them, so a change between those two says nothing by itself.
+    ``fractional`` names the columns planned as ``Int64`` that hold a fraction now.
     """
     baseline = null_baseline(fp)
     now_shares = null_shares(blanks, rows)
@@ -260,9 +280,11 @@ def add_shape_findings(
                 )
             continue
         if changed:
+            family = (canonicalize_dtype(was), canonicalize_dtype(now))
             same_values = (
-                before is not None and before < 1.0
-                and (canonicalize_dtype(was), canonicalize_dtype(now)) == ("float", "int")
+                (family == ("float", "int") and before is not None and before < 1.0)
+                or (family[0] == "float" and now == "Int64")
+                or (was == "Int64" and family[1] == "float" and col not in fractional)
             )
             report.findings.append(
                 DriftFinding(

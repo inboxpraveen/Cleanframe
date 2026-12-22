@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from . import _chunk_state
 from .errors import CleanFrameError, CleanFrameWarning, OutputError
 
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -84,19 +85,56 @@ def map_pure(series: pd.Series, fn: Callable[[Any], Any]) -> pd.Series:
     would have) and fanned back out by position. Missing cells use ``fn(NaN)``, as the
     plain map would. Anything that is not an all-``str`` object column, or that has
     little repetition, takes the ordinary path.
+
+    In a streamed replay every chunk of a long file takes the per-value path, as the
+    whole file does (the trailing ``fn(NaN)`` makes whole numbers decimals), and results
+    are remembered from one chunk to the next.
     """
-    n = len(series)
+    state = _chunk_state.current()
+    if state is not None and state.cell_by_cell:
+        return pd.Series([fn(v) for v in series], index=series.index, dtype=object, name=series.name)
+    if holds_large_ints(series):
+        return _map_ints(series, fn)
+    n = len(series) if state is None else state.rows
     if n < _UNIQUE_MAP_MIN_ROWS or not is_pure_string(series):
         return series.map(fn)
     codes, uniques = pd.factorize(series)
-    if len(uniques) > n * _UNIQUE_MAP_MAX_SHARE:
-        return series.map(fn)
+    if state is None:
+        if len(uniques) > n * _UNIQUE_MAP_MAX_SHARE:
+            return series.map(fn)
+    else:
+        fn = state.cached(fn)
     probe = pd.Series([*uniques, np.nan], dtype=object)
     mapped = probe.map(fn)
     out = mapped.iloc[codes]  # a code of -1 (missing) selects the trailing fn(NaN) result
     out.index = series.index
     out.name = series.name
     return out
+
+
+def holds_large_ints(series: pd.Series) -> bool:
+    """True for a nullable integer column with a blank and a value a float64 rounds.
+
+    ``Series.map`` hands such a column to the function as floats, so
+    ``9007199254740993`` arrives as its neighbour. Smaller values survive that.
+    """
+    dtype = series.dtype
+    if not (pd.api.types.is_extension_array_dtype(dtype) and pd.api.types.is_integer_dtype(dtype)):
+        return False
+    present = series.dropna()
+    if not len(present) or len(present) == len(series):
+        return False
+    return bool(present.max() >= 2**53 or present.min() <= -(2**53))
+
+
+def _map_ints(series: pd.Series, fn: Callable[[Any], Any]) -> pd.Series:
+    """``series.map(fn)`` on exact integers; a result of whole numbers keeps the type."""
+    cells = [fn(np.nan if v is pd.NA else int(v)) for v in series]
+    out = pd.Series(cells, index=series.index, dtype=object, name=series.name)
+    if pd.api.types.infer_dtype(out, skipna=True) == "integer":
+        return out.astype(series.dtype)
+    # Whole numbers beside fractions stay as they are: one float type would round them.
+    return out if pd.api.types.infer_dtype(out, skipna=True) == "mixed-integer-float" else out.infer_objects()
 
 
 def is_string_like(series: pd.Series) -> bool:

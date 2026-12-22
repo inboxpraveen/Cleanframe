@@ -86,6 +86,114 @@ def _text_kwargs() -> dict[str, Any]:
     return {"dtype": str, "keep_default_na": False, "na_values": [""]}
 
 
+_INFINITY_RE = _re.compile(r"[+-]?inf(?:inity)?", _re.IGNORECASE)
+_WHOLE_NUMBER_RE = _re.compile(r"[+-]?[0-9]+")
+#: Past this a float64 cannot hold every whole number.
+_EXACT_INT = 2**53
+
+
+def parser_options(kwargs: dict) -> dict[str, Any]:
+    """``read_csv`` options that make a value's reading depend on the value alone.
+
+    pandas types a large file in blocks by default, so one column can come back part
+    numbers and part text, cut where the blocks happened to end. Its default float
+    parser is also off by one in the last digit for about one value in five. Only the
+    C parser takes these options (pandas raises if it then falls back to the Python
+    one), so they are left out where the separator needs the Python parser.
+    """
+    sep = kwargs.get("sep", ",")
+    if kwargs.get("engine", "c") != "c" or not isinstance(sep, str):
+        return {}
+    if len(sep) != 1 or not sep.isascii():
+        return {}
+    options: dict[str, Any] = {"low_memory": False}
+    if kwargs.get("float_precision") is None:
+        options["float_precision"] = "round_trip"
+    return options
+
+
+def float_needs_literals(low: float, high: float, blanks: bool) -> bool:
+    """Whether a float64 column's fields must be read again as text, from its range."""
+    if low == -math.inf or high == math.inf:
+        return True
+    return bool(blanks and (high >= _EXACT_INT or low <= -_EXACT_INT))
+
+
+class FloatLiterals:
+    """The type a column read as float64 should have, from its fields as text.
+
+    ``Int64`` when every value is a whole number in the 64-bit range and one is too
+    large for a float to hold: only the blanks made the column float, and an ID such as
+    9007199254740993 would come back as its neighbour. ``object`` when a value is a
+    number too large for a float (the code ``12E456``): it is text, not infinity.
+    """
+
+    def __init__(self) -> None:
+        self._whole = True
+        self._large = False
+        self._overflow = False
+
+    def add(self, text: pd.Series) -> None:
+        for value in text.dropna().unique():
+            token = value.strip()
+            if _WHOLE_NUMBER_RE.fullmatch(token):
+                number = int(token)
+                self._whole = self._whole and -(2**63) <= number < 2**63
+                self._large = self._large or abs(number) >= _EXACT_INT
+            else:
+                self._whole = False
+            try:
+                infinite = math.isinf(float(token))
+            except ValueError:
+                continue
+            if infinite and not _INFINITY_RE.fullmatch(token):
+                self._overflow = True
+
+    @property
+    def dtype(self) -> str:
+        if self._overflow:
+            return "object"
+        return "Int64" if self._whole and self._large else "float64"
+
+
+def text_to_int64(series: pd.Series) -> pd.Series:
+    """Whole numbers read as text, as ``Int64``, without passing through float."""
+    values = [None if v is None or v != v else int(v) for v in series]
+    return pd.Series(pd.array(values, dtype="Int64"), index=series.index, name=series.name)
+
+
+def _read_csv(path: Path, kwargs: dict) -> pd.DataFrame:
+    """``pandas.read_csv``, keeping numbers a float64 cannot hold (see FloatLiterals)."""
+    options = {**kwargs, **parser_options(kwargs)}
+    with pandas_source(path) as src:
+        df = pd.read_csv(src, **options)
+    if any(kwargs.get(k) is not None for k in ("dtype", "converters", "decimal", "thousands")):
+        return df  # the caller said how to read numbers
+    if not isinstance(df, pd.DataFrame):  # chunksize= / iterator= passed through
+        return df
+    at = [
+        i for i, dtype in enumerate(df.dtypes)
+        if dtype == "float64" and len(df)
+        and float_needs_literals(df.iloc[:, i].min(), df.iloc[:, i].max(), df.iloc[:, i].hasnans)
+    ]
+    if not at:
+        return df
+    options["dtype"] = str
+    if "names" not in kwargs and "header" not in kwargs:
+        options["usecols"] = [df.columns[i] for i in at]  # headers are unique by now
+    with pandas_source(path) as src:
+        raw = pd.read_csv(src, **options)
+    for i in at:
+        text = raw[df.columns[i]]
+        literals = FloatLiterals()
+        literals.add(text)
+        if literals.dtype == "Int64":
+            df.isetitem(i, text_to_int64(text))
+        elif literals.dtype == "object":
+            df.isetitem(i, text)
+    return df
+
+
 def _pandas_skiprows(skiprows: int | list[int] | None, blank_lines: int):
     """Translate public ``skiprows`` into pandas line indices.
 
@@ -292,13 +400,15 @@ def _width_rows(lines: Iterator[str], delimiter: str) -> Iterator[list[str]]:
     other threads or buffering a whole multiline field.
     """
     for line in lines:
+        if '"' not in line:
+            row = line.rstrip("\r\n").split(delimiter)
+            # Only a record of one field can be a blank line.
+            yield [] if len(row) == 1 and _blank_csv_line(line, delimiter) else row
+            continue
         if _blank_csv_line(line, delimiter):
             yield []
             continue
         line = line.rstrip("\r\n")
-        if '"' not in line:
-            yield line.split(delimiter)
-            continue
         row = []
         start = 0
         while True:
@@ -341,10 +451,34 @@ def _check_row_widths(path: Path, kwargs: dict, *, chunked: bool = False) -> Non
     limit = kwargs.get("nrows")
     try:
         with open_text(path, kwargs.get("encoding", _CSV_READ_ENCODING)) as handle:
-            records = _width_rows(handle, delimiter)
+            quoted: list[str] = []
+
+            def lines() -> Iterator[str]:
+                while (line := quoted.pop() if quoted else next(handle, None)) is not None:
+                    yield line
+
+            records = _width_rows(lines(), delimiter)
+            sep = _re.escape(delimiter)
+            # A leading literal lets the search jump from quote to quote.
+            closed = _re.compile(rf'"(?<![^{sep}]")[^"]*"(?={sep}|[\r\n]*$)') if len(delimiter) == 1 else None
             width = None
             count = 0
-            for number, row in enumerate(records):
+            number = -1
+            for line in handle:
+                number += 1
+                # Fields that open and close on this line. A quote left over (escaped,
+                # stray or still open) needs the full reading below.
+                plain = closed.sub("x", line) if closed and width is not None and '"' in line else line
+                if width is not None and '"' not in plain and 0 < plain.count(delimiter) < width:
+                    # The usual record: not blank and not too wide. Counting its
+                    # delimiters is enough, and several times faster than splitting.
+                    if number not in skipped:
+                        count += 1
+                        if count == limit or (count == 1 and not chunked and "usecols" not in kwargs):
+                            break
+                    continue
+                quoted.append(line)
+                row = next(records)
                 if number in skipped or not row:
                     continue
                 if width is None:
@@ -368,6 +502,19 @@ def _check_row_widths(path: Path, kwargs: dict, *, chunked: bool = False) -> Non
         raise CleanFrameError(f"Could not verify field counts in {path.name}: {exc}.") from exc
     except (OSError, UnicodeError, LookupError):
         return  # pandas reports the input failure with encoding and location.
+
+
+def _padded_width(path: Path, kwargs: dict) -> int | None:
+    """The header's field count if every field past it is empty, else ``None``."""
+    if "usecols" in kwargs:
+        return None
+    try:
+        _check_row_widths(path, kwargs, chunked=True)
+    except CleanFrameError:
+        return None
+    options = {k: v for k, v in kwargs.items() if k in ("encoding", "sep", "skiprows", "index_col")}
+    with pandas_source(path) as src:
+        return len(pd.read_csv(src, nrows=0, **options, **parser_options(options)).columns)
 
 
 def _csv_skiprows(path: Path, kwargs: dict, skiprows, offset: int) -> list[int] | None:
@@ -910,7 +1057,13 @@ def _read_columnar_head(
     """
     import pyarrow as pa
 
-    from ._stream_io import arrow_to_pandas, ipc_batches, range_indexes, with_range_indexes
+    from ._stream_io import (
+        arrow_to_pandas,
+        exact_ints,
+        ipc_batches,
+        range_indexes,
+        with_range_indexes,
+    )
 
     batches: list[Any] = []
     have = 0
@@ -951,7 +1104,8 @@ def _read_columnar_head(
                 table = None
     if table is None:
         return _read_columnar(path, suffix, wanted, {})
-    df = with_range_indexes(arrow_to_pandas(table if rows is None else table.slice(0, rows)), ranges, 0)
+    table = table if rows is None else table.slice(0, rows)
+    df = with_range_indexes(exact_ints(arrow_to_pandas(table), table), ranges, 0)
     return df[wanted] if wanted else df
 
 
@@ -975,6 +1129,8 @@ def _read_columnar(path: Path, suffix: str, columns, kwargs: dict) -> pd.DataFra
 
     if suffix == ".parquet":
         df = pd.read_parquet(path, columns=wanted, **kwargs)
+        if not kwargs:
+            df = _exact_columnar(df, path, suffix)
     elif _ipc_stream_format(path):
         if kwargs:
             raise CleanFrameError(
@@ -984,9 +1140,36 @@ def _read_columnar(path: Path, suffix: str, columns, kwargs: dict) -> pd.DataFra
         return _read_columnar_head(path, suffix, wanted, None)
     else:
         df = pd.read_feather(path, columns=wanted, **kwargs)
+        if not kwargs:
+            df = _exact_columnar(df, path, suffix)
     df = index_as_columns(df)
     # Requested order, whatever order the engine returns the columns in.
     return df[wanted] if wanted else df
+
+
+def _exact_columnar(df: pd.DataFrame, path: Path, suffix: str) -> pd.DataFrame:
+    """Read integer columns again that pandas turned to float only because of nulls.
+
+    Only those holding a value a float64 rounds; every other column keeps its type.
+    """
+    names = [
+        str(name) for name, dtype in zip(df.columns, df.dtypes, strict=True)
+        if dtype == "float64" and len(df)
+        and float_needs_literals(df[name].min(), df[name].max(), df[name].hasnans)
+    ] if df.columns.is_unique else []
+    if not names:
+        return df
+    from ._stream_io import exact_ints
+
+    if suffix == ".parquet":
+        import pyarrow.parquet as pq
+
+        table = pq.read_table(path, columns=names)
+    else:
+        import pyarrow.feather as feather
+
+        table = feather.read_table(str(path), columns=names)
+    return exact_ints(df, table)
 
 
 def _ipc_stream_format(path: Path) -> bool:
@@ -1224,7 +1407,9 @@ def _read_frame(
                 k: v for k, v in kwargs.items() if k in ("encoding", "sep", "skiprows", "index_col")
             }
             with pandas_source(path) as src:
-                available = list(pd.read_csv(src, nrows=0, **header_kwargs).columns)
+                available = list(
+                    pd.read_csv(src, nrows=0, **header_kwargs, **parser_options(header_kwargs)).columns
+                )
             missing = [c for c in columns if c not in available]
             if missing:
                 raise CleanFrameError(
@@ -1243,8 +1428,15 @@ def _read_frame(
                 warnings.filterwarnings(
                     "ignore", message="Length of header or names", category=pd.errors.ParserWarning
                 )
-                with pandas_source(path) as src:
-                    df = pd.read_csv(src, **kwargs)
+                try:
+                    df = _read_csv(path, kwargs)
+                except pd.errors.ParserError:
+                    # A record is wider than the header. Trailing delimiters are only
+                    # padding, wherever in the file they start.
+                    width = _padded_width(path, kwargs)
+                    if width is None:
+                        raise
+                    df = _read_csv(path, {**kwargs, "usecols": range(width)})
         except pd.errors.ParserError as exc:
             hint = _header_hint(path, kwargs["encoding"], kwargs.get("sep"), blank_lines)
             if not hint:
