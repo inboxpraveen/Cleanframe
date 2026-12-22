@@ -156,13 +156,15 @@ Streaming first scans the input, then replays the recipe. Chunked reads must agr
 later chunk can infer a different type from an earlier one and render the same
 value differently (`2` vs `2.0`). The first pass is a bounded-memory scan that
 learns the types a whole-frame read would infer (an integer column with a blank
-anywhere becomes float, text anywhere makes the column text) and checks schema
+anywhere becomes float, or `Int64` when a float would round a value; text anywhere makes the
+column text) and checks schema
 and date-format drift across **every** row, so a drifted file, or a blank
 beyond the first 200 rows, is refused with a `DriftError` exactly as
 `apply_recipe` would, before any output exists. The second pass cleans and
 writes, with those types pinned, so the streamed file is byte-identical to a
 whole-frame replay in every drift mode (including `on_drift="warn"` /
-`check_drift=False`). A value that cannot be read is a `CleanFrameError` naming
+`check_drift=False`). When a result's type depends on the whole file (`round` giving whole
+numbers in one chunk and decimals in the next), one more pass runs with that type fixed. A value that cannot be read is a `CleanFrameError` naming
 the chunk, never a raw pandas exception. A CSV column of booleans with blanks
 streams as `True`/`False`/missing, as a whole-file read gives it. A column that mixes
 booleans with other text across chunks has no chunk-independent equivalent and is

@@ -274,7 +274,7 @@ human-readable output goes to stderr, so `cleanframe ... --json | jq` is safe in
 
 ```json
 {
-  "cleanframe_version": "0.8.1",
+  "cleanframe_version": "0.9.0",
   "command": "apply",
   "input": "incoming.csv",
   "status": "ok",
