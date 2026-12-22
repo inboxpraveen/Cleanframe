@@ -1,6 +1,7 @@
 """A recipe can be repaired after the source changes, one accepted finding at a time."""
 
 import json
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -327,3 +328,21 @@ def test_repairing_never_calls_a_model(tmp_path, recipe, monkeypatch):
     recipe.meta["generated_by"] = "llm:some/model"
     fixed, _ = cf.suggest_update(_csv(tmp_path, _base().assign(Tax=1)), recipe, accept="new_column")
     assert "unresolved_drift" not in fixed.meta
+
+
+def test_a_recipe_written_by_the_0_8_1_release_replays_to_the_same_bytes(tmp_path):
+    """tests/fixtures/v0_8_1 was planned and replayed by the published 0.8.1 package."""
+    old = Path(__file__).parent / "fixtures" / "v0_8_1"
+    source, recipe = old / "orders.csv", old / "orders.recipe.yaml"
+    result = cf.apply_recipe(source, recipe)
+    cf.write_frame(result.dataframe, tmp_path / "whole.csv")
+    cf.write_frame(result.quarantine, tmp_path / "held.csv")
+    expected = _lines(old / "orders.clean.csv")
+    assert _lines(tmp_path / "whole.csv") == expected
+    assert _lines(tmp_path / "held.csv") == _lines(old / "orders.quarantine.csv")
+    assert not result.drift.findings and result.drift.null_increase is None
+    assert cf.Recipe.load(recipe).to_yaml() == cf.Recipe.from_yaml(cf.Recipe.load(recipe).to_yaml()).to_yaml()
+
+
+def _lines(path):
+    return path.read_text(encoding="utf-8").splitlines()  # git may check fixtures out as CRLF
