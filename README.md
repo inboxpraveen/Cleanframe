@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/inboxpraveen/Cleanframe/main/docs/assets/Logo.svg" alt="CleanFrame logo" width="120" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/inboxpraveen/Cleanframe/main/docs/assets/Cover-dark.png">
+    <img src="https://raw.githubusercontent.com/inboxpraveen/Cleanframe/main/docs/assets/Cover.png" alt="CleanFrame. Messy spreadsheets cleaned by a saved recipe. Replays run in pandas, with no model calls." width="100%">
+  </picture>
 </p>
 
 <h1 align="center">CleanFrame</h1>
@@ -364,3 +367,5 @@ benchmark runs and fixes for data import problems.
 | **$250** for a one-time recipe build | Send one file. You get a schema and a complete recipe committed to your repo, the cleaned output with a report and a diff of every changed cell, a 30-minute handover call, and 30 days of support |
 
 The [Sponsors page](https://github.com/sponsors/inboxpraveen) has the current tiers and terms.
+
+There is a longer write-up of this project on [my portfolio](https://inboxpraveen.github.io/projects/project-14.html).
